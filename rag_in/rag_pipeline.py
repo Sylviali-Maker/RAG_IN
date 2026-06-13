@@ -292,7 +292,7 @@ ANSWER_SYSTEM = """你是公司内部的同事，用户在问关于合伙人制�
 2. 直接说内容，不要说"根据文档""文档中提到""根据以上信息"这类开场白
 3. 引用金额、年限、比例等数字时必须准确
 4. 如果提供的内容里没有相关信息，就说"这个我不太确定，建议问一下相关负责人"
-5. 回答简洁，不要重复用户的问题"""
+5. 回答要完整，把相关内容都告诉用户，不要只回答一两个字"""
 
 ANSWER_USER = """以下是相关内容：
 {context}
@@ -349,7 +349,7 @@ def generate_answer(query: str, contexts: list[str], max_context_chars: int = 30
             {'role': 'system', 'content': ANSWER_SYSTEM},
             {'role': 'user', 'content': ANSWER_USER.format(context=combined, query=query)},
         ]
-        out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.2)
+        out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.5)
         answer = out['choices'][0]['message']['content'].strip()
 
         # 后处理兜底: 强制移除禁用词
@@ -692,7 +692,7 @@ DOC_TOPICS = [
     '级别', '一级', '二级', '三级', '奖励', '惩罚', '修正',
     '冬眠', '使命', '理念', '模式', 'O2O', '机制', '保障',
     '透明', '进度', '岗位', '产品经理', '技术', '前端', '测试',
-    '工资', '薪资', '收益', '赚钱', '利润', '成本', '费用',
+    '工资', '薪资', '底薪', '收益', '赚钱', '利润', '成本', '费用',
     '回购', '赎回', '挂靠', '兼职', '全职', '灵活就业',
     '271原则', '分红方式', '分红权时间', '出资比例',
     '加入', '流程', '沟通', '联系', '洽谈', '对接', '步骤',
