@@ -103,24 +103,23 @@ def rag_memory():
 def rag_chat():
     """
     Session 模式 RAG 对话
-    请求: {query, session_id?, user_id?}
-    响应: {status, answer, need_human, session_id, user_id, chat_log?}
+    请求: {query, session_id?}
+    响应: {status, answer, need_human, session_id, chat_log?}
     """
     data = request.get_json(force=True)
     query = data.get('query', '').strip()
     session_id = data.get('session_id', '')
-    user_id = data.get('user_id', '')
 
     if not query:
         return jsonify({'error': 'query 不能为空'}), 400
 
     from .rag_pipeline import create_session
 
-    # 复用或创建 session (支持 user_id 隔离)
+    # 复用或创建 session
     if session_id and session_id in _sessions:
         session = _sessions[session_id]
     else:
-        session = create_session(session_id, user_id)
+        session = create_session(session_id)
         _sessions[session.session_id] = session
 
     result = session.chat_with_retry(query)
@@ -130,9 +129,6 @@ def rag_chat():
         from .rag_pipeline import WELCOME_MSG
         result['welcome'] = WELCOME_MSG
         session.is_new = False
-
-    # 返回 user_id
-    result['user_id'] = session.user_id
 
     # 文件意图: 将绝对路径转为下载 URL (URL编码文件名)
     if result.get('files'):

@@ -812,7 +812,6 @@ class RAGSession:
     """
     用户会话管理
     - session_id 隔离
-    - user_id 用户标识 (支持多用户数据分离)
     - 对话记录持久化到 data/use/{session_id}.txt (仅问答内容)
     - 滑动窗口 10 轮
     - 追问循环 (最多2次)
@@ -820,19 +819,15 @@ class RAGSession:
     - 新用户自动发送欢迎语
     """
 
-    def __init__(self, session_id: str = None, user_id: str = ''):
+    def __init__(self, session_id: str = None):
         self.session_id = session_id or str(uuid.uuid4())[:8]
-        self.user_id = user_id or f'anonymous_{self.session_id[:4]}'
         self.history = []  # [{role, content}]
         self.clarify_count = 0  # 当前连续追问次数
         self.created_at = time.strftime('%Y-%m-%d %H:%M:%S')
         self.is_new = True  # 标记是否为新 session,首次返回后置 False
         self.sent_files = set()  # 已发送的文件名集合
         os.makedirs(SESSION_DIR, exist_ok=True)
-        # 按 user_id 分目录存储
-        user_dir = os.path.join(SESSION_DIR, self.user_id)
-        os.makedirs(user_dir, exist_ok=True)
-        self._save_path = os.path.join(user_dir, f'{self.session_id}.txt')
+        self._save_path = os.path.join(SESSION_DIR, f'{self.session_id}.txt')
         # 自动写入欢迎语
         self._add_msg('assistant', WELCOME_MSG)
 
@@ -1079,9 +1074,9 @@ class RAGSession:
 
 # ==================== 快捷函数 ====================
 
-def create_session(session_id: str = None, user_id: str = '') -> RAGSession:
+def create_session(session_id: str = None) -> RAGSession:
     """创建新会话"""
-    return RAGSession(session_id, user_id)
+    return RAGSession(session_id)
 
 
 # ==================== CLI 测试 ====================
