@@ -99,22 +99,20 @@ def _load_embed():
 
 @retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_reranker():
-    """加载 bge-reranker ONNX int8（带重试+熔断）"""
+    """加载 bge-reranker（带重试+熔断）"""
     cb = get_circuit_breaker('reranker', failure_threshold=3, recovery_timeout=60)
     if not cb.can_execute():
         raise Exception('Reranker 熔断中，稍后重试')
 
-    from optimum.onnxruntime import ORTModelForSequenceClassification
-    from transformers import AutoTokenizer
-    path = os.path.join(PROJECT_ROOT, 'models', 'bge-reranker-onnx-int8')
-    print(f"[Pipeline] 加载 Reranker ONNX int8...")
+    from sentence_transformers import CrossEncoder
+    path = _model_path('reranker')
+    print(f"[Pipeline] 加载 Reranker...")
     t0 = time.time()
     try:
-        model = ORTModelForSequenceClassification.from_pretrained(path, file_name="model_quantized.onnx")
-        tokenizer = AutoTokenizer.from_pretrained(path)
-        print(f"[Pipeline] Reranker ONNX 加载耗时: {time.time()-t0:.1f}s")
+        model = CrossEncoder(path, max_length=512, device='cpu')
+        print(f"[Pipeline] Reranker 加载耗时: {time.time()-t0:.1f}s")
         cb.record_success()
-        return {'model': model, 'tokenizer': tokenizer}
+        return model
     except Exception as e:
         cb.record_failure()
         raise
@@ -294,25 +292,17 @@ def deduplicate(candidates: list) -> list:
 
 
 def rerank(query: str, candidates: list, top_k: int = 3) -> list:
-    """bge-reranker ONNX int8 精排（加载→用→释放）"""
-    import numpy as np
+    """bge-reranker 精排（加载→用→释放）"""
     if not candidates:
         return []
 
-    reranker_data = _load_reranker()
-    model = reranker_data['model']
-    tokenizer = reranker_data['tokenizer']
+    reranker = _load_reranker()
     try:
         texts = [c.get('content', '') for c in candidates]
         pairs = [(query, t) for t in texts]
-
-        # ONNX 推理
-        inputs = tokenizer(pairs, padding=True, truncation=True, return_tensors="np")
-        outputs = model(**inputs)
-        scores = outputs.logits.flatten().tolist()
+        scores = reranker.predict(pairs, show_progress_bar=False)
     finally:
-        _release(model, "Reranker ONNX")
-        _release(tokenizer, "tokenizer")
+        _release(reranker, "Reranker")
 
     scored = list(zip(candidates, scores))
     scored.sort(key=lambda x: x[1], reverse=True)
