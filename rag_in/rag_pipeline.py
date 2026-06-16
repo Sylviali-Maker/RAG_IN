@@ -291,14 +291,15 @@ def deduplicate(candidates: list) -> list:
     return unique
 
 
-def rerank(query: str, candidates: list, top_k: int = 3) -> list:
+def rerank(query: str, candidates: list, top_k: int = 3, max_content_len: int = 512) -> list:
     """bge-reranker 精排（加载→用→释放）"""
     if not candidates:
         return []
 
     reranker = _load_reranker()
     try:
-        texts = [c.get('content', '') for c in candidates]
+        # 截断长内容，提高 Reranker 速度
+        texts = [c.get('content', '')[:max_content_len] for c in candidates]
         pairs = [(query, t) for t in texts]
         scores = reranker.predict(pairs, show_progress_bar=False)
     finally:
@@ -522,6 +523,10 @@ def search_once(query: str, bm25_threshold: float = 0.3) -> dict:
                 all_candidates.append(r)
 
             unique_candidates = deduplicate(all_candidates)
+            # 限制候选数量，提高 Reranker 速度
+            max_candidates = 10
+            if len(unique_candidates) > max_candidates:
+                unique_candidates = unique_candidates[:max_candidates]
             reranked = rerank(query, unique_candidates, top_k=3)
             trace['stages']['rerank'] = {
                 'time': round(time.time() - t0, 2),
