@@ -738,6 +738,15 @@ FILE_INTENT_MAP = {
     },
 }
 
+# 自动附带文件: 当用户提到分红相关问题时，自动发送分红文件（不跳过RAG）
+AUTO_ATTACH_MAP = {
+    '分红': {
+        'trigger_keywords': ['分红', '分红权', '分红比率', '分红基数', '分红方式', '收益'],
+        'files': ['21 分红基数-常用 第34版.doc', '31 分红方式-比率 第34版.doc'],
+        'label': '分红相关文件（分红基数+分红方式）',
+    },
+}
+
 
 def detect_file_intent(query: str) -> list[str]:
     """
@@ -751,6 +760,25 @@ def detect_file_intent(query: str) -> list[str]:
                 matched.append(key)
                 break
     return matched
+
+
+def detect_auto_attach(query: str, sent_files: set) -> list[str]:
+    """
+    检测是否需要自动附带文件（不跳过RAG，回答问题的同时附带文件）
+    返回需要自动附带的文件绝对路径列表
+    """
+    files_to_attach = []
+    for key, cfg in AUTO_ATTACH_MAP.items():
+        for kw in cfg['trigger_keywords']:
+            if kw in query:
+                # 检查文件是否已发送过
+                for fname in cfg['files']:
+                    if fname not in sent_files:
+                        abs_path = os.path.join(DATA_DIR, fname)
+                        if os.path.exists(abs_path):
+                            files_to_attach.append(abs_path)
+                break
+    return files_to_attach
 
 
 # ==================== Session 管理 ====================
@@ -784,6 +812,7 @@ class RAGSession:
     """
     用户会话管理
     - session_id 隔离
+    - user_id 用户标识 (支持多用户数据分离)
     - 对话记录持久化到 data/use/{session_id}.txt (仅问答内容)
     - 滑动窗口 10 轮
     - 追问循环 (最多2次)
@@ -791,15 +820,19 @@ class RAGSession:
     - 新用户自动发送欢迎语
     """
 
-    def __init__(self, session_id: str = None):
+    def __init__(self, session_id: str = None, user_id: str = ''):
         self.session_id = session_id or str(uuid.uuid4())[:8]
+        self.user_id = user_id or f'anonymous_{self.session_id[:4]}'
         self.history = []  # [{role, content}]
         self.clarify_count = 0  # 当前连续追问次数
         self.created_at = time.strftime('%Y-%m-%d %H:%M:%S')
         self.is_new = True  # 标记是否为新 session,首次返回后置 False
         self.sent_files = set()  # 已发送的文件名集合
         os.makedirs(SESSION_DIR, exist_ok=True)
-        self._save_path = os.path.join(SESSION_DIR, f'{self.session_id}.txt')
+        # 按 user_id 分目录存储
+        user_dir = os.path.join(SESSION_DIR, self.user_id)
+        os.makedirs(user_dir, exist_ok=True)
+        self._save_path = os.path.join(user_dir, f'{self.session_id}.txt')
         # 自动写入欢迎语
         self._add_msg('assistant', WELCOME_MSG)
 
@@ -974,6 +1007,9 @@ class RAGSession:
             }
 
         # 非文件意图 → 走正常RAG流程
+        # 检测是否需要自动附带文件（如分红问题自动附带分红文件）
+        auto_attach_files = detect_auto_attach(query, self.sent_files)
+
         self._add_msg('user', query)
         context_query = self._build_context_query(query)
         result = search_with_split(context_query)
@@ -982,15 +1018,25 @@ class RAGSession:
         if result['status'] == 'answered':
             self.clarify_count = 0
             answer = result['answer']
+
+            # 自动附带文件提示
+            if auto_attach_files:
+                for f in auto_attach_files:
+                    self.sent_files.add(os.path.basename(f))
+                answer += '\n\n另外，这是分红相关文件，请一并查看。'
+
             answer += FOLLOW_UP_MSG
             self._add_msg('assistant', answer)
-            return {
+            resp = {
                 'status': 'answered',
                 'answer': answer,
                 'need_human': False,
                 'session_id': self.session_id,
                 'sub_questions': result.get('sub_questions', []),
             }
+            if auto_attach_files:
+                resp['files'] = auto_attach_files
+            return resp
 
         # 检索失败
         self.clarify_count += 1
@@ -1033,9 +1079,9 @@ class RAGSession:
 
 # ==================== 快捷函数 ====================
 
-def create_session(session_id: str = None) -> RAGSession:
+def create_session(session_id: str = None, user_id: str = '') -> RAGSession:
     """创建新会话"""
-    return RAGSession(session_id)
+    return RAGSession(session_id, user_id)
 
 
 # ==================== CLI 测试 ====================
