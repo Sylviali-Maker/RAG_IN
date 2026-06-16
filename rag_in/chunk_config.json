@@ -9,7 +9,8 @@
     },
     "reranker": {
       "name": "BAAI/bge-reranker-v2-m3",
-      "path": "models/bge-reranker-v2-m3"
+      "type": "ONNX int8",
+      "path": "models/bge-reranker-onnx-int8"
     },
     "llm": {
       "name": "Qwen/Qwen2.5-1.5B-Instruct",

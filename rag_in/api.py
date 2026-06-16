@@ -99,6 +99,28 @@ def rag_memory():
     return jsonify(get_memory_usage())
 
 
+@app.route('/rag/status', methods=['GET'])
+def rag_status():
+    """查看系统状态（熔断器+队列）"""
+    from .rag_pipeline import get_all_circuit_breakers, get_memory_usage
+    from .request_queue import get_request_queue
+
+    cb_status = get_all_circuit_breakers()
+    mem_status = get_memory_usage()
+
+    try:
+        queue = get_request_queue()
+        queue_stats = queue.get_stats()
+    except:
+        queue_stats = {'note': '队列未初始化'}
+
+    return jsonify({
+        'memory': mem_status,
+        'circuit_breakers': cb_status,
+        'queue': queue_stats,
+    })
+
+
 @app.route('/rag/chat', methods=['POST'])
 def rag_chat():
     """

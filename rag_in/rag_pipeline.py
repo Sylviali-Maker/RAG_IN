@@ -14,6 +14,9 @@ import threading
 import chromadb
 from llama_cpp import Llama
 
+# 熔断器 + 重试
+from .circuit_breaker import get_circuit_breaker, retry_with_backoff, FallbackChain, get_all_circuit_breakers
+
 # 项目根目录 (RAG_IN/)
 PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), '..'))
 RAG_IN_DIR = os.path.dirname(__file__)
@@ -46,14 +49,24 @@ def _model_path(config_key):
 _model_lock = threading.Lock()
 
 
+@retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_llm(n_ctx=4096, n_threads=4):
-    """加载 Qwen2.5 GGUF"""
+    """加载 Qwen2.5 GGUF（带重试+熔断）"""
+    cb = get_circuit_breaker('llm', failure_threshold=3, recovery_timeout=60)
+    if not cb.can_execute():
+        raise Exception('LLM 熔断中，稍后重试')
+
     path = _model_path('llm')
     print(f"[Pipeline] 加载 Qwen: {os.path.basename(path)}")
     t0 = time.time()
-    llm = Llama(model_path=path, n_ctx=n_ctx, n_threads=n_threads, verbose=False)
-    print(f"[Pipeline] Qwen 加载耗时: {time.time()-t0:.1f}s")
-    return llm
+    try:
+        llm = Llama(model_path=path, n_ctx=n_ctx, n_threads=n_threads, verbose=False)
+        print(f"[Pipeline] Qwen 加载耗时: {time.time()-t0:.1f}s")
+        cb.record_success()
+        return llm
+    except Exception as e:
+        cb.record_failure()
+        raise
 
 
 def load_llm(n_ctx=4096, n_threads=4):
@@ -61,28 +74,50 @@ def load_llm(n_ctx=4096, n_threads=4):
     return _load_llm(n_ctx, n_threads)
 
 
+@retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_embed():
-    """加载 bge-base-zh-v1.5 ONNX int8 embedding"""
+    """加载 bge-base-zh-v1.5 ONNX int8 embedding（带重试+熔断）"""
+    cb = get_circuit_breaker('embed', failure_threshold=3, recovery_timeout=60)
+    if not cb.can_execute():
+        raise Exception('Embedding 熔断中，稍后重试')
+
     from optimum.onnxruntime import ORTModelForFeatureExtraction
     from transformers import AutoTokenizer
     path = _model_path('embedding')
     print(f"[Pipeline] 加载 bge-base-zh-v1.5 ONNX int8...")
     t0 = time.time()
-    model = ORTModelForFeatureExtraction.from_pretrained(path, file_name="model_quantized.onnx")
-    tokenizer = AutoTokenizer.from_pretrained(path)
-    print(f"[Pipeline] bge-base-zh-v1.5 ONNX int8 加载耗时: {time.time()-t0:.1f}s")
-    return {'model': model, 'tokenizer': tokenizer}
+    try:
+        model = ORTModelForFeatureExtraction.from_pretrained(path, file_name="model_quantized.onnx")
+        tokenizer = AutoTokenizer.from_pretrained(path)
+        print(f"[Pipeline] bge-base-zh-v1.5 ONNX int8 加载耗时: {time.time()-t0:.1f}s")
+        cb.record_success()
+        return {'model': model, 'tokenizer': tokenizer}
+    except Exception as e:
+        cb.record_failure()
+        raise
 
 
+@retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_reranker():
-    """加载 bge-reranker"""
-    from sentence_transformers import CrossEncoder
-    path = _model_path('reranker')
-    print(f"[Pipeline] 加载 Reranker...")
+    """加载 bge-reranker ONNX int8（带重试+熔断）"""
+    cb = get_circuit_breaker('reranker', failure_threshold=3, recovery_timeout=60)
+    if not cb.can_execute():
+        raise Exception('Reranker 熔断中，稍后重试')
+
+    from optimum.onnxruntime import ORTModelForSequenceClassification
+    from transformers import AutoTokenizer
+    path = os.path.join(PROJECT_ROOT, 'models', 'bge-reranker-onnx-int8')
+    print(f"[Pipeline] 加载 Reranker ONNX int8...")
     t0 = time.time()
-    model = CrossEncoder(path, max_length=512, device='cpu')
-    print(f"[Pipeline] Reranker 加载耗时: {time.time()-t0:.1f}s")
-    return model
+    try:
+        model = ORTModelForSequenceClassification.from_pretrained(path, file_name="model_quantized.onnx")
+        tokenizer = AutoTokenizer.from_pretrained(path)
+        print(f"[Pipeline] Reranker ONNX 加载耗时: {time.time()-t0:.1f}s")
+        cb.record_success()
+        return {'model': model, 'tokenizer': tokenizer}
+    except Exception as e:
+        cb.record_failure()
+        raise
 
 
 def _release(obj, name):
@@ -259,17 +294,25 @@ def deduplicate(candidates: list) -> list:
 
 
 def rerank(query: str, candidates: list, top_k: int = 3) -> list:
-    """bge-reranker 精排（加载→用→释放）"""
+    """bge-reranker ONNX int8 精排（加载→用→释放）"""
+    import numpy as np
     if not candidates:
         return []
 
-    reranker = _load_reranker()
+    reranker_data = _load_reranker()
+    model = reranker_data['model']
+    tokenizer = reranker_data['tokenizer']
     try:
         texts = [c.get('content', '') for c in candidates]
         pairs = [(query, t) for t in texts]
-        scores = reranker.predict(pairs, show_progress_bar=False)
+
+        # ONNX 推理
+        inputs = tokenizer(pairs, padding=True, truncation=True, return_tensors="np")
+        outputs = model(**inputs)
+        scores = outputs.logits.flatten().tolist()
     finally:
-        _release(reranker, "Reranker")
+        _release(model, "Reranker ONNX")
+        _release(tokenizer, "tokenizer")
 
     scored = list(zip(candidates, scores))
     scored.sort(key=lambda x: x[1], reverse=True)
