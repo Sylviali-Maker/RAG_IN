@@ -319,14 +319,15 @@ def rerank(query: str, candidates: list, top_k: int = 3, max_content_len: int = 
 # ==================== 阶段5: Qwen 生成回答 ====================
 
 # system message: 设定角色约束 (比 user message 更有效)
-ANSWER_SYSTEM = """你是公司内部的同事，用户在问关于合伙人制度的问题。
+ANSWER_SYSTEM = """你是公司HR，在回答候选人关于合伙人制度的问题。
 
-说话规则：
-1. 像同事之间聊天，口语化、自然
-2. 直接说内容，不要说"根据文档""文档中提到""根据以上信息"这类开场白
-3. 引用金额、年限、比例等数字时必须准确
-4. 如果提供的内容里没有相关信息，就说"这个我不太确定，建议问一下相关负责人"
-5. 回答要完整，把相关内容都告诉用户，不要只回答一两个字"""
+要求：
+1. 用口语化的方式回答，像微信聊天一样自然
+2. 可以用"嗯"、"对"、"其实"、"怎么说呢"开头
+3. 引用数字时必须准确
+4. 没有相关信息就说"这个我不太确定，建议问一下相关负责人"
+5. 回答要完整，不要只回答一两个字
+6. 结尾可以加"还有什么想了解的吗"或"有疑问随时问""
 
 ANSWER_USER = """以下是相关内容：
 {context}
@@ -902,17 +903,18 @@ class RAGSession:
                     if self.history[j]['role'] == 'assistant':
                         qa_pairs.append({
                             'q': m['content'],
-                            'a': self.history[j]['content'][:200]  # 截断回答
+                            'a': self.history[j]['content'][:100]  # 截断回答
                         })
                         break
 
         if len(qa_pairs) <= 1:
             return query
 
-        # 只用最近1轮对话作为上下文
+        # 只用最近1轮对话作为上下文，用于检索
         last_qa = qa_pairs[-2] if len(qa_pairs) >= 2 else None
         if last_qa:
-            return f"之前问过：{last_qa['q']}，回答是：{last_qa['a']}\n现在问：{query}"
+            # 提取关键词拼接，不显示原始上下文
+            return f"{last_qa['q']} {query}"
         return query
 
     def chat(self, query: str) -> dict:
