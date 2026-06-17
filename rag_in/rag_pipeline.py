@@ -363,15 +363,34 @@ FORBIDDEN_PHRASES = [
 ]
 
 
-def _sanitize_answer(answer: str) -> str:
-    """后处理: 移除禁用词开头"""
+def _sanitize_answer(answer: str, query: str = '') -> str:
+    """后处理: 移除禁用词开头 + 移除重复问题"""
+    # 移除禁用词
     for phrase in FORBIDDEN_PHRASES:
         if answer.startswith(phrase):
             answer = answer[len(phrase):].lstrip()
             break
-    # 也处理中间出现的情况 (替换为空)
     for phrase in FORBIDDEN_PHRASES:
         answer = answer.replace(phrase, '')
+
+    # 移除"好的，"、"可以"等开头
+    bad_starts = ['好的，', '好的,', '可以，', '可以,', '没问题，', '没问题,',
+                  '当然可以，', '当然可以,', '好的。', '可以。']
+    for start in bad_starts:
+        if answer.startswith(start):
+            answer = answer[len(start):].lstrip()
+
+    # 移除重复的问题（如"可以介绍一下合伙人制度吗？"）
+    if query:
+        # 检查回答是否以问题形式开头
+        import re
+        # 匹配"xxx吗？"或"xxx吗?"的模式
+        question_pattern = r'^.{2,20}(吗？|吗\?|呢？|呢\?)'
+        match = re.match(question_pattern, answer)
+        if match:
+            # 如果开头是问题形式，去掉这部分
+            answer = answer[match.end():].lstrip()
+
     return answer.strip()
 
 
@@ -395,8 +414,8 @@ def generate_answer(query: str, contexts: list[str], max_context_chars: int = 30
         out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.5)
         answer = out['choices'][0]['message']['content'].strip()
 
-        # 后处理兜底: 强制移除禁用词
-        answer = _sanitize_answer(answer)
+        # 后处理兜底: 强制移除禁用词 + 移除重复问题
+        answer = _sanitize_answer(answer, query)
     finally:
         _release(llm, "Qwen(generate)")
 
