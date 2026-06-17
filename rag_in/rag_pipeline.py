@@ -893,12 +893,26 @@ class RAGSession:
 
     def _build_context_query(self, query: str) -> str:
         """结合历史对话构建上下文查询（处理指代消解）"""
-        user_msgs = [m['content'] for m in self.history if m['role'] == 'user']
-        if len(user_msgs) <= 1:
+        # 提取最近的问答对
+        qa_pairs = []
+        for i, m in enumerate(self.history):
+            if m['role'] == 'user':
+                # 找对应的回答
+                for j in range(i + 1, len(self.history)):
+                    if self.history[j]['role'] == 'assistant':
+                        qa_pairs.append({
+                            'q': m['content'],
+                            'a': self.history[j]['content'][:200]  # 截断回答
+                        })
+                        break
+
+        if len(qa_pairs) <= 1:
             return query
-        prev = user_msgs[-2] if len(user_msgs) >= 2 else ''
-        if prev:
-            return f"{prev}（补充：{query}）"
+
+        # 只用最近1轮对话作为上下文
+        last_qa = qa_pairs[-2] if len(qa_pairs) >= 2 else None
+        if last_qa:
+            return f"之前问过：{last_qa['q']}，回答是：{last_qa['a']}\n现在问：{query}"
         return query
 
     def chat(self, query: str) -> dict:
