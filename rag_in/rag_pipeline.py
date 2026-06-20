@@ -428,9 +428,9 @@ def _sanitize_answer(answer: str, query: str = '') -> str:
     return answer.strip()
 
 
-def generate_answer(query: str, contexts: list[str], max_context_chars: int = 3000) -> dict:
+def generate_answer(query: str, contexts: list[str], max_context_chars: int = 4000) -> dict:
     """Qwen 生成最终回答（加载→用→释放）"""
-    llm = _load_llm(n_ctx=4096)
+    llm = _load_llm(n_ctx=5000)
     try:
         combined = ''
         count = 0
