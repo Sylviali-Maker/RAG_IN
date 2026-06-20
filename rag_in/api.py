@@ -4,8 +4,11 @@ POST /search       - 单条查询，返回 top-k 结果（含置信度过滤）
 POST /rag          - 单次 RAG 检索 (无 session)
 POST /rag/chat     - Session 模式 RAG 对话 (含追问+人工触发)
 GET  /eval         - 跑完整评测集，返回自动化指标
+GET  /rag/status   - 查看系统状态
 """
 import os
+import threading
+import time
 from urllib.parse import quote
 from flask import Flask, request, jsonify, render_template, send_file
 from .search_engine import SearchEngine, CONFIDENCE_THRESHOLD
@@ -17,6 +20,27 @@ engine = SearchEngine(DB_PATH)
 
 # Session 池 (内存中, 重启丢失)
 _sessions = {}
+
+
+def _cleanup_task():
+    """后台清理任务：每60秒清理过期缓存和会话"""
+    from .cache_manager import get_query_cache, get_session_manager
+    while True:
+        time.sleep(60)
+        try:
+            cache = get_query_cache()
+            session_mgr = get_session_manager()
+            cache_expired = cache.cleanup()
+            session_expired = session_mgr.cleanup()
+            if cache_expired or session_expired:
+                print(f'[Cleanup] 缓存过期: {cache_expired}, 会话超时: {session_expired}')
+        except Exception as e:
+            print(f'[Cleanup] 错误: {e}')
+
+
+# 启动后台清理线程
+_cleanup_thread = threading.Thread(target=_cleanup_task, daemon=True)
+_cleanup_thread.start()
 
 
 @app.route('/')
@@ -101,9 +125,10 @@ def rag_memory():
 
 @app.route('/rag/status', methods=['GET'])
 def rag_status():
-    """查看系统状态（熔断器+队列）"""
+    """查看系统状态（熔断器+队列+缓存）"""
     from .rag_pipeline import get_all_circuit_breakers, get_memory_usage
     from .request_queue import get_request_queue
+    from .cache_manager import get_query_cache, get_session_manager
 
     cb_status = get_all_circuit_breakers()
     mem_status = get_memory_usage()
@@ -114,10 +139,15 @@ def rag_status():
     except:
         queue_stats = {'note': '队列未初始化'}
 
+    cache_stats = get_query_cache().get_stats()
+    session_stats = get_session_manager().get_stats()
+
     return jsonify({
         'memory': mem_status,
         'circuit_breakers': cb_status,
         'queue': queue_stats,
+        'cache': cache_stats,
+        'sessions': session_stats,
     })
 
 
@@ -136,13 +166,27 @@ def rag_chat():
         return jsonify({'error': 'query 不能为空'}), 400
 
     from .rag_pipeline import create_session
+    from .cache_manager import get_query_cache, get_session_manager
 
-    # 复用或创建 session
-    if session_id and session_id in _sessions:
-        session = _sessions[session_id]
+    cache = get_query_cache()
+    session_mgr = get_session_manager()
+
+    # 检查查询缓存（相同问题直接返回缓存结果）
+    cached_result = cache.get(query)
+    if cached_result and not session_id:
+        return jsonify(cached_result)
+
+    # 复用或创建 session（支持超时管理）
+    session = None
+    if session_id:
+        session = session_mgr.get(session_id)
+        if session is None:
+            # 会话超时，创建新会话
+            session = create_session(session_id)
+            session_mgr.set(session_id, session)
     else:
         session = create_session(session_id)
-        _sessions[session.session_id] = session
+        session_mgr.set(session.session_id, session)
 
     result = session.chat_with_retry(query)
 
@@ -162,6 +206,10 @@ def rag_chat():
     # 人工触发时返回对话记录路径
     if result.get('need_human'):
         result['chat_log'] = session._save_path
+
+    # 缓存结果（只缓存成功回答，不缓存追问）
+    if result.get('status') == 'answered' and not session_id:
+        cache.set(query, result)
 
     return jsonify(result)
 
