@@ -505,7 +505,7 @@ def format_faq_context(bm25_results: list) -> list:
 RERANK_THRESHOLD = 0.15
 
 
-def search_once(query: str, bm25_threshold: float = 0.3) -> dict:
+def search_once(query: str) -> dict:
     """
     单次检索（不含追问循环）
     返回: {status, answer/clarify_msg, contexts, stages, analysis}
@@ -539,10 +539,12 @@ def search_once(query: str, bm25_threshold: float = 0.3) -> dict:
     }
 
     # 决策: 是否需要向量检索
-    need_vector = bm25_top1_conf < bm25_threshold
+    # BM25 置信度 > 0.5 时直接用 BM25 结果，不走向量检索
+    BM25_DIRECT_THRESHOLD = 0.5
+    need_vector = bm25_top1_conf < BM25_DIRECT_THRESHOLD
     trace['stages']['decision'] = {
         'bm25_top1_conf': bm25_top1_conf,
-        'threshold': bm25_threshold,
+        'threshold': BM25_DIRECT_THRESHOLD,
         'go_vector': need_vector and not SKIP_VECTOR,
     }
 
@@ -688,12 +690,12 @@ def split_questions(query: str) -> list:
     return [query]
 
 
-def search_sequential(questions: list, bm25_threshold: float = 0.8) -> list:
+def search_sequential(questions: list) -> list:
     """串行检索多个子问题（模型单例非线程安全，不能并行）"""
     results = []
     for q in questions:
         try:
-            result = search_once(q, bm25_threshold)
+            result = search_once(q)
             results.append({'question': q, 'result': result})
         except Exception as e:
             results.append({'question': q, 'result': {'status': 'error', 'answer': str(e)}})
@@ -742,7 +744,7 @@ def merge_answers(questions: list, sub_results: list) -> dict:
     }
 
 
-def search_with_split(query: str, bm25_threshold: float = 0.8) -> dict:
+def search_with_split(query: str) -> dict:
     """多问题拆分 + 并行检索 + 合并回答"""
     t_start = time.time()
 
@@ -752,12 +754,12 @@ def search_with_split(query: str, bm25_threshold: float = 0.8) -> dict:
 
     if len(questions) == 1:
         # 单问题直接检索
-        result = search_once(query, bm25_threshold)
+        result = search_once(query)
         result['sub_questions'] = questions
         return result
 
     # 串行检索
-    sub_results = search_sequential(questions, bm25_threshold)
+    sub_results = search_sequential(questions)
 
     # 合并回答
     merged = merge_answers(questions, sub_results)
