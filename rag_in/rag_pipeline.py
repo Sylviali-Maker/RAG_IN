@@ -449,18 +449,17 @@ def generate_answer(query: str, contexts: list[str], max_context_chars: int = 30
 
 # ==================== 追问生成 ====================
 
-CLARIFY_PROMPT = """你是一个专业的合伙人制度文档问答助手。用户的问题在现有文档中没有检索到匹配内容。
-
-请根据用户的问题，生成一个简短的追问，引导用户提供更多信息或换个方式提问。
+CLARIFY_PROMPT = """你是公司客服，用户的问题比较模糊，需要追问清楚。
 
 要求：
-- 友好、自然
-- 说明为什么没找到（可能是什么方面的问题）
-- 引导用户补充具体信息（如具体场景、具体角色、具体条款）
+- 像微信聊天一样自然
+- 不要说"没有检索到"、"没有找到"这样的话
+- 直接问用户想了解哪方面
 - 不超过2句话
+- 不要用"我"这个人称
 
 用户问题：{query}
-已有对话历史：
+对话历史：
 {history}
 
 请生成追问："""
@@ -1002,15 +1001,14 @@ class RAGSession:
                 resp['files'] = file_intent['files_to_send']
             return resp
 
-        # 无结果 → 追问
+        # 无结果 → 追问（返回answered，不暴露need_clarify）
         clarify_msg = generate_clarification(query, self._get_qa_pairs())
         self._add_msg('assistant', clarify_msg)
         return {
-            'status': 'need_clarify',
+            'status': 'answered',
             'answer': clarify_msg,
             'need_human': False,
             'session_id': self.session_id,
-            'attempt': 1,
         }
 
     def _check_file_intent(self, query: str) -> dict:
@@ -1134,16 +1132,15 @@ class RAGSession:
         # 检索失败
         self.clarify_count += 1
 
-        # 还可以追问
+        # 还可以追问（返回answered，不暴露need_clarify）
         if self.clarify_count <= max_clarify:
             clarify_msg = generate_clarification(query, self._get_qa_pairs())
             self._add_msg('assistant', clarify_msg)
             return {
-                'status': 'need_clarify',
+                'status': 'answered',
                 'answer': clarify_msg,
                 'need_human': False,
                 'session_id': self.session_id,
-                'attempt': self.clarify_count,
             }
 
         # 超过追问次数 → 触发人工
