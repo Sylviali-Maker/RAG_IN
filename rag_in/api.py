@@ -151,6 +151,133 @@ def rag_status():
     })
 
 
+# 任务结果存储（内存中）
+_task_results = {}
+
+
+@app.route('/rag/chat/async', methods=['POST'])
+def rag_chat_async():
+    """
+    异步 RAG 对话（消息队列模式）
+    请求: {query, session_id?}
+    响应: {task_id, status: 'queued'}
+    客户端轮询 GET /rag/task/{task_id} 获取结果
+    """
+    import uuid
+    data = request.get_json(force=True)
+    query = data.get('query', '').strip()
+    session_id = data.get('session_id', '')
+
+    if not query:
+        return jsonify({'error': 'query 不能为空'}), 400
+
+    # 生成任务ID
+    task_id = str(uuid.uuid4())[:8]
+
+    # 检查缓存
+    from .cache_manager import get_query_cache
+    cache = get_query_cache()
+    cached_result = cache.get(query)
+    if cached_result and not session_id:
+        _task_results[task_id] = {'status': 'completed', 'result': cached_result}
+        return jsonify({'task_id': task_id, 'status': 'completed', 'result': cached_result})
+
+    # 提交到队列
+    from .request_queue import get_request_queue
+    queue = get_request_queue()
+
+    def process_task():
+        """处理任务"""
+        try:
+            from .rag_pipeline import create_session
+            from .cache_manager import get_session_manager
+
+            session_mgr = get_session_manager()
+
+            # 获取或创建 session
+            session = None
+            if session_id:
+                session = session_mgr.get(session_id)
+                if session is None:
+                    session = create_session(session_id)
+                    session_mgr.set(session_id, session)
+            else:
+                session = create_session(session_id)
+                session_mgr.set(session.session_id, session)
+
+            # 处理请求
+            result = session.chat_with_retry(query)
+
+            # 新 session 首次响应附带欢迎语
+            if session.is_new:
+                from .rag_pipeline import WELCOME_MSG
+                result['welcome'] = WELCOME_MSG
+                session.is_new = False
+
+            # 文件意图: 将绝对路径转为下载 URL
+            if result.get('files'):
+                result['file_urls'] = [
+                    f'/download/{quote(os.path.basename(f))}' for f in result['files']
+                ]
+                del result['files']
+
+            # 人工触发时返回对话记录路径
+            if result.get('need_human'):
+                result['chat_log'] = session._save_path
+
+            # 缓存结果
+            if result.get('status') == 'answered' and not session_id:
+                cache.set(query, result)
+
+            # 存储结果
+            _task_results[task_id] = {'status': 'completed', 'result': result}
+
+        except Exception as e:
+            _task_results[task_id] = {'status': 'failed', 'error': str(e)}
+
+    # 提交到队列
+    try:
+        future = queue.submit(process_task)
+        _task_results[task_id] = {'status': 'queued', 'future': future}
+        return jsonify({'task_id': task_id, 'status': 'queued'})
+    except Exception as e:
+        return jsonify({'error': f'队列提交失败: {e}'}), 500
+
+
+@app.route('/rag/task/<task_id>', methods=['GET'])
+def get_task_result(task_id):
+    """
+    获取异步任务结果
+    响应: {status: 'queued'|'processing'|'completed'|'failed', result?: {...}}
+    """
+    if task_id not in _task_results:
+        return jsonify({'error': '任务不存在'}), 404
+
+    task = _task_results[task_id]
+
+    if task['status'] == 'queued':
+        # 检查是否已完成
+        if 'future' in task and task['future'].done():
+            try:
+                task['future'].result()  # 触发异常（如果有）
+                task['status'] = 'completed'
+            except Exception as e:
+                task['status'] = 'failed'
+                task['error'] = str(e)
+
+    if task['status'] == 'completed':
+        result = task.get('result', {})
+        # 清理任务
+        del _task_results[task_id]
+        return jsonify({'status': 'completed', 'result': result})
+    elif task['status'] == 'failed':
+        error = task.get('error', '未知错误')
+        del _task_results[task_id]
+        return jsonify({'status': 'failed', 'error': error})
+    else:
+        return jsonify({'status': task['status']})
+
+
 @app.route('/rag/chat', methods=['POST'])
 def rag_chat():
     """
