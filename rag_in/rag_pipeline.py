@@ -545,8 +545,8 @@ def search_once(query: str) -> dict:
     }
 
     # 决策: 是否需要向量检索
-    # BM25 置信度 > 0.5 时直接用 BM25 结果，不走向量检索
-    BM25_DIRECT_THRESHOLD = 0.5
+    # BM25 置信度 > 0.4 时直接用 BM25 结果，不走向量检索
+    BM25_DIRECT_THRESHOLD = 0.4
     need_vector = bm25_top1_conf < BM25_DIRECT_THRESHOLD
     trace['stages']['decision'] = {
         'bm25_top1_conf': bm25_top1_conf,
