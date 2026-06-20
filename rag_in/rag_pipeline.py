@@ -49,9 +49,19 @@ def _model_path(config_key):
 _model_lock = threading.Lock()
 
 
+# 模型缓存（常驻内存，不释放）
+_llm_cache = None
+_embed_cache = None
+_reranker_cache = None
+
+
 @retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_llm(n_ctx=4096, n_threads=4):
-    """加载 Qwen2.5 GGUF（带重试+熔断）"""
+    """加载 Qwen2.5 GGUF（带重试+熔断+缓存）"""
+    global _llm_cache
+    if _llm_cache is not None:
+        return _llm_cache
+
     cb = get_circuit_breaker('llm', failure_threshold=3, recovery_timeout=60)
     if not cb.can_execute():
         raise Exception('LLM 熔断中，稍后重试')
@@ -63,6 +73,7 @@ def _load_llm(n_ctx=4096, n_threads=4):
         llm = Llama(model_path=path, n_ctx=n_ctx, n_threads=n_threads, verbose=False)
         print(f"[Pipeline] Qwen 加载耗时: {time.time()-t0:.1f}s")
         cb.record_success()
+        _llm_cache = llm
         return llm
     except Exception as e:
         cb.record_failure()
@@ -76,7 +87,11 @@ def load_llm(n_ctx=4096, n_threads=4):
 
 @retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_embed():
-    """加载 bge-base-zh-v1.5 ONNX int8 embedding（带重试+熔断）"""
+    """加载 bge-base-zh-v1.5 ONNX int8 embedding（带重试+熔断+缓存）"""
+    global _embed_cache
+    if _embed_cache is not None:
+        return _embed_cache
+
     cb = get_circuit_breaker('embed', failure_threshold=3, recovery_timeout=60)
     if not cb.can_execute():
         raise Exception('Embedding 熔断中，稍后重试')
@@ -91,7 +106,8 @@ def _load_embed():
         tokenizer = AutoTokenizer.from_pretrained(path)
         print(f"[Pipeline] bge-base-zh-v1.5 ONNX int8 加载耗时: {time.time()-t0:.1f}s")
         cb.record_success()
-        return {'model': model, 'tokenizer': tokenizer}
+        _embed_cache = {'model': model, 'tokenizer': tokenizer}
+        return _embed_cache
     except Exception as e:
         cb.record_failure()
         raise
@@ -99,7 +115,11 @@ def _load_embed():
 
 @retry_with_backoff(max_retries=2, base_delay=1.0, exceptions=(MemoryError, OSError, RuntimeError))
 def _load_reranker():
-    """加载 bge-reranker（带重试+熔断）"""
+    """加载 bge-reranker（带重试+熔断+缓存）"""
+    global _reranker_cache
+    if _reranker_cache is not None:
+        return _reranker_cache
+
     cb = get_circuit_breaker('reranker', failure_threshold=3, recovery_timeout=60)
     if not cb.can_execute():
         raise Exception('Reranker 熔断中，稍后重试')
@@ -112,6 +132,7 @@ def _load_reranker():
         model = CrossEncoder(path, max_length=512, device='cpu')
         print(f"[Pipeline] Reranker 加载耗时: {time.time()-t0:.1f}s")
         cb.record_success()
+        _reranker_cache = model
         return model
     except Exception as e:
         cb.record_failure()
@@ -119,11 +140,9 @@ def _load_reranker():
 
 
 def _release(obj, name):
-    """释放模型 + 强制 GC"""
-    if obj is not None:
-        del obj
-        gc.collect()
-        print(f"[Pipeline] {name} 已释放")
+    """释放模型 + 强制 GC（现在模型已缓存，不实际释放）"""
+    # 模型已缓存，不释放
+    pass
 
 
 def get_memory_usage() -> dict:
@@ -413,7 +432,7 @@ def generate_answer(query: str, contexts: list[str], max_context_chars: int = 30
             {'role': 'system', 'content': ANSWER_SYSTEM},
             {'role': 'user', 'content': ANSWER_USER.format(context=combined, query=query)},
         ]
-        out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.5)
+        out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.2)
         answer = out['choices'][0]['message']['content'].strip()
 
         # 后处理兜底: 强制移除禁用词 + 移除重复问题
@@ -855,11 +874,15 @@ MAX_TURNS = 10  # 滑动窗口: 最多保留10轮
 
 # 用户接入时自动发送的欢迎语
 WELCOME_MSG = (
-    '你好呀~\n'
-    '咱们公司是做自研互联网项目的，采用全员合伙制，不需要出资，收益完全跟项目绑定。\n'
-    '目前团队有40多人，正在招产品、Java架构、算法、APP开发、测试运维这些岗位。\n'
-    '支持远程兼职，时间比较自由。\n'
-    '有啥想了解的可以随时问，如果觉得合适可以先看看《合作模式简介》~'
+    '你好，先做基本说明，细节可再问：\n'
+    '我们以O2O模式运营自研互联网项目，采用全员合伙制 + GitLab远程协作 + 金士顿自由文化，不做外包，无需出资。'
+    '现有40余人团队（含12位资深成员），正招聘产品、Java架构、算法、APP开发、测试运维等岗位。'
+    '收益完全与项目绑定：需等项目产生盈利后方可分红（无底薪），分红期至法定退休年龄,'
+    '不承诺盈利，最坏情况为劳务无回报（风险已隔离）。公司承担千万内启动资金，分红后台透明，逾期付滞纳金。\n'
+    '目前支持远程兼职(后期如果分红大于你的本职可以再协商全职)、时间自主；全职也可居家/边旅行边工作。有意可找我要《合作模式简介》。'
+    '首先索要《合作模式简介》→ ①看后认可模式 → 索《项目简介》→ ②有兴趣 → 索《入伙合同》→ '
+    '③沟通条款 → ④明确签约意向 → ⑤你提交简历和做过的相关项目资料 → '
+    '⑥进行技术审核(3天内会联系你) → ⑦视频面谈 → ⑧提交签约资料 → ⑨线上签合同 → ⑩入群开展工作。'
 )
 
 # 每次回答结尾追加的引导语
