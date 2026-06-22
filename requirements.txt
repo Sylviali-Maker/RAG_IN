@@ -1,0 +1,15 @@
+# RAG_IN 项目依赖
+
+# === 现有模块依赖 ===
+flask                  # Web API (api.py)
+fastapi                # Web API (api_fastapi.py)
+uvicorn                # ASGI 服务器 (api_fastapi.py)
+pydantic               # 数据模型 (api_fastapi.py)
+jieba                  # 中文分词 (search_engine.py, init_db.py)
+rank_bm25              # BM25 评估 (eval_bm25.py)
+olefile                # .doc 二进制解析 (parser/extract_hzhz.py)
+
+# === 文档智能解析 (document_intelligence_splitter) ===
+unstructured[all-docs] # 版面感知解析：PDF/DOCX/MD/PPTX 等
+python-docx            # DOCX 解析（unstructured 可选依赖）
+pdf2image              # PDF 图像转换（hi_res 策略需要）
