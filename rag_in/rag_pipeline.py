@@ -11,6 +11,8 @@ import time
 import uuid
 import threading
 
+import jieba
+
 import chromadb
 from llama_cpp import Llama
 
@@ -26,6 +28,11 @@ CONFIG_PATH = os.path.join(RAG_IN_DIR, 'chunk_config.json')
 DB_PATH = os.path.join(RAG_IN_DIR, 'output', 'faq.db')
 CHROMA_PATH = os.path.join(RAG_IN_DIR, 'chroma_db')
 SESSION_DIR = os.path.join(RAG_IN_DIR, 'data', 'use')
+
+# MLflow 全链路追踪
+import mlflow
+mlflow.set_tracking_uri("sqlite:///" + os.path.join(RAG_IN_DIR, 'output', 'mlflow.db'))
+mlflow.set_experiment("rag-pipeline")
 
 # 内存控制: 设为 True 跳过向量检索(BGE-M3+Reranker)，仅用 BM25+Qwen
 # False = 尝试完整向量检索，内存不足时自动降级为 BM25-only
@@ -45,9 +52,6 @@ def _model_path(config_key):
 
 
 # ==================== 模型按需加载+用完释放 (省内存) ====================
-
-_model_lock = threading.Lock()
-
 
 # 模型缓存（常驻内存，不释放）
 _llm_cache = None
@@ -139,12 +143,6 @@ def _load_reranker():
         raise
 
 
-def _release(obj, name):
-    """释放模型 + 强制 GC（现在模型已缓存，不实际释放）"""
-    # 模型已缓存，不释放
-    pass
-
-
 def get_memory_usage() -> dict:
     """获取当前进程内存使用"""
     try:
@@ -172,12 +170,12 @@ def warmup():
 
 # ==================== 阶段1: Qwen 分析 ====================
 
-ANALYZE_PROMPT = """你是一个检索助手。请分析用户问题，输出 JSON 格式的结果。
+ANALYZE_PROMPT = """你是一个检索助手，服务于合伙人制度FAQ系统。请分析用户问题，输出 JSON 格式的结果。
 
 要求：
-1. keywords: 提取核心关键词（中文术语），用于 BM25 关键词检索
+1. keywords: 核心关键词（至少2个），用这个系统的术语(合作模式/分红/底薪/合伙人/远程办公/入伙/签约/团队等)，【禁止】输出单个泛词如"模式""方式""方法""怎么做"
 2. intent: 用一句话概括用户想了解什么
-3. expanded_query: 将口语化表达改写为正式文档术语，补充同义词，用于向量检索
+3. expanded_query: 将口语化表达用正式术语改写完整，补充同义表述
 
 只输出 JSON，不要解释。
 
@@ -187,15 +185,13 @@ ANALYZE_PROMPT = """你是一个检索助手。请分析用户问题，输出 JS
 {{"keywords": "关键词1 关键词2 ...", "intent": "用户想了解...", "expanded_query": "正式术语的完整查询"}}"""
 
 
+@mlflow.trace(name="qwen_analyze", span_type="LLM")
 def analyze_query(query: str) -> dict:
     """Qwen 分析用户问题，提取关键词和意图（加载→用→释放）"""
     llm = _load_llm()
-    try:
-        messages = [{'role': 'user', 'content': ANALYZE_PROMPT.format(query=query)}]
-        out = llm.create_chat_completion(messages=messages, max_tokens=200, temperature=0.2)
-        text = out['choices'][0]['message']['content'].strip()
-    finally:
-        _release(llm, "Qwen(analyze)")
+    messages = [{'role': 'user', 'content': ANALYZE_PROMPT.format(query=query)}]
+    out = llm.create_chat_completion(messages=messages, max_tokens=200, temperature=0.2)
+    text = out['choices'][0]['message']['content'].strip()
 
     try:
         if '```' in text:
@@ -230,11 +226,24 @@ def get_bm25_engine():
     return _bm25_engine
 
 
+@mlflow.trace(name="bm25_retrieval", span_type="RETRIEVER")
 def search_bm25(query: str, top_k: int = 3) -> list:
-    """BM25 检索 SQLite FAQ + chunk 文档库"""
+    """BM25 仅检索 SQLite FAQ 索引（不含 chunk）"""
     engine = get_bm25_engine()
-    results = engine.search_all(query, top_k=top_k)
-    return results
+    results = engine.search(query, top_k=top_k, threshold=0.0)
+    # 统一格式为 search_all 兼容
+    formatted = []
+    for r in results:
+        formatted.append({
+            'type': 'faq',
+            'faq_id': r['faq_id'],
+            'question': r['question'],
+            'content': '\n'.join(r.get('answer_points', [])),
+            'answer_points': r.get('answer_points', []),
+            'score': r['score'],
+            'confidence': r['confidence'],
+        })
+    return formatted
 
 
 # ==================== 阶段3: BGE-M3 向量检索 ====================
@@ -251,26 +260,23 @@ def get_chroma_collection():
     return _chroma_collection
 
 
+@mlflow.trace(name="vector_search", span_type="RETRIEVER")
 def search_vector(query: str, top_k: int = 10) -> list:
     """bge-base-zh-v1.5 ONNX int8 + ChromaDB 粗排（加载→用→释放）"""
     import numpy as np
     embed_data = _load_embed()
     model = embed_data['model']
     tokenizer = embed_data['tokenizer']
-    try:
-        t0 = time.time()
-        inputs = tokenizer([query], padding=True, truncation=True, return_tensors="np")
-        outputs = model(**inputs)
-        # mean pooling
-        q_emb = np.mean(outputs.last_hidden_state, axis=1)[0]
-        if hasattr(q_emb, 'tolist'):
-            q_emb = q_emb.tolist()
-        else:
-            q_emb = list(q_emb)
-        encode_time = time.time() - t0
-    finally:
-        _release(model, "bge-base-zh-v1.5 ONNX")
-        _release(tokenizer, "tokenizer")
+    t0 = time.time()
+    inputs = tokenizer([query], padding=True, truncation=True, return_tensors="np")
+    outputs = model(**inputs)
+    # mean pooling
+    q_emb = np.mean(outputs.last_hidden_state, axis=1)[0]
+    if hasattr(q_emb, 'tolist'):
+        q_emb = q_emb.tolist()
+    else:
+        q_emb = list(q_emb)
+    encode_time = time.time() - t0
 
     t1 = time.time()
     coll = get_chroma_collection()
@@ -310,19 +316,17 @@ def deduplicate(candidates: list) -> list:
     return unique
 
 
+@mlflow.trace(name="rerank", span_type="RERANKER")
 def rerank(query: str, candidates: list, top_k: int = 3, max_content_len: int = 512) -> list:
     """bge-reranker 精排（加载→用→释放）"""
     if not candidates:
         return []
 
     reranker = _load_reranker()
-    try:
-        # 截断长内容，提高 Reranker 速度
-        texts = [c.get('content', '')[:max_content_len] for c in candidates]
-        pairs = [(query, t) for t in texts]
-        scores = reranker.predict(pairs, show_progress_bar=False)
-    finally:
-        _release(reranker, "Reranker")
+    # 截断长内容，提高 Reranker 速度
+    texts = [c.get('content', '')[:max_content_len] for c in candidates]
+    pairs = [(query, t) for t in texts]
+    scores = reranker.predict(pairs, show_progress_bar=False)
 
     scored = list(zip(candidates, scores))
     scored.sort(key=lambda x: x[1], reverse=True)
@@ -342,24 +346,24 @@ ANSWER_SYSTEM = """你是公司客服，在回答关于合伙人制度的问题�
 
 【最高规则】必须严格基于<参考内容>回答，不能自己发挥！
 
-硬性约束：
-1. 只能使用<参考内容>中明确写的信息
-2. 不能添加<参考内容>中没有的信息
-3. 不能推测、不能联想、不能补充
-4. 如果<参考内容>没有相关信息，必须说"这个不太确定，建议问一下相关负责人"
+【违规惩罚】如果回答中包含<参考内容>之外的推测、编造内容，你将收到严重警告。每次违规都会被记录。
+
+
+【兜底机制】如果<参考内容>中找不到与问题直接相关的答案，一律回复："这个问题需人工回复哈"，绝对禁止说"未找到相关信息""文档中没有"等机器人口吻
 
 回答风格：
 1. 用口语化的方式回答，像微信聊天一样自然
 2. 不要用"我"这个人称，用"咱们"、"公司"、"这边"代替
-3. 回答要完整，把相关内容都告诉用户
-4. 如果用户问题太模糊（如"介绍一下"），要追问想了解哪方面
+3. 回答要适中，把相关内容告诉用户，避免大段文字输出
+
 
 错误示例（绝对不能这样回答）：
 - <参考内容>说"全程不用向公司投资"，不能回答"需要投资"
-- <参考内容>说"不缴纳社保"，不能回答"按正常社保缴纳"
-- 不能编造<参考内容>中没有的数字、比例、金额
+- <参考内容>说"公司不缴纳社保,但提供挂靠"，不能回答"按正常社保缴纳"
+- 不能编造<参考内容>中没有的数字、比例、金额、百分比
 - 不要用"好的"、"可以"、"没问题"这样的开头
 - 不要重复用户的问题
+- 【关键】不要输出"34%"、"200亿"、"模特"、抽成比例等与合伙人制度无关的行业术语
 
 正确示例：
 - 用户问"没有工资吗"，要回答："咱们这边是没有底薪的，收益完全来自项目分红，每个项目的进度不同，但目前处于开发阶段还未涉及盈利..."
@@ -368,6 +372,12 @@ ANSWER_SYSTEM = """你是公司客服，在回答关于合伙人制度的问题�
 - 问题明确时直接回答："咱们公司是做自研互联网项目的..."
 
 【特别注意】当用户问"没有工资吗"、"工资多少"等问题时，必须完整回答收益模式，不能只说"没有工资"！
+
+硬性约束：
+1. 只能使用<参考内容>中明确写的信息
+2. 不能添加<参考内容>中没有的信息
+3. 不能推测、不能联想、不能补充
+4. 不能重复读用户问题
 """
 
 ANSWER_USER = """<参考内容>
@@ -378,34 +388,8 @@ ANSWER_USER = """<参考内容>
 
 请基于<参考内容>直接回答，不能添加参考内容中没有的信息："""
 
-# 禁用词后处理替换表
-FORBIDDEN_PHRASES = [
-    '根据文档中的信息，',
-    '根据文档中的信息:',
-    '根据文档中的信息：',
-    '根据文档，',
-    '根据文档:',
-    '根据文档：',
-    '根据以上文档，',
-    '根据以上信息，',
-    '基于文档，',
-    '文档中提到，',
-    '文档中提到:',
-    '文档中说，',
-    '根据提供的文档，',
-    '根据提供的信息，',
-]
-
-
 def _sanitize_answer(answer: str, query: str = '') -> str:
-    """后处理: 移除禁用词开头 + 移除重复问题"""
-    # 移除禁用词
-    for phrase in FORBIDDEN_PHRASES:
-        if answer.startswith(phrase):
-            answer = answer[len(phrase):].lstrip()
-            break
-    for phrase in FORBIDDEN_PHRASES:
-        answer = answer.replace(phrase, '')
+    """后处理: 移除不良开头 + 移除回声"""
 
     # 移除"好的，"、"可以"等开头
     bad_starts = ['好的，', '好的,', '可以，', '可以,', '没问题，', '没问题,',
@@ -414,44 +398,54 @@ def _sanitize_answer(answer: str, query: str = '') -> str:
         if answer.startswith(start):
             answer = answer[len(start):].lstrip()
 
-    # 移除重复的问题（如"可以介绍一下合伙人制度吗？"）
+    # 移除回声: 回答以"你们这个xxx"复读用户问题开头 → 去掉
     if query:
-        # 检查回答是否以问题形式开头
-        import re
+        # 用户问: "你们这个有风险吗?" → 回答不应以"你们这个有风险"开头
+        echo = re.sub(r'[？?！!吗呢吧啊]', '', query).strip()
+        if len(echo) >= 3:
+            pat = re.escape(echo[:8])  # 取前8个字做精确匹配
+            m = re.match(pat, answer)
+            if m:
+                tail = answer[m.end():]
+                tail = re.sub(r'^[。，,、；;\s]+', '', tail)
+                if len(tail) >= 3:  # 确保去掉后还有内容
+                    answer = tail
+
         # 匹配"xxx吗？"或"xxx吗?"的模式
         question_pattern = r'^.{2,20}(吗？|吗\?|呢？|呢\?)'
         match = re.match(question_pattern, answer)
         if match:
-            # 如果开头是问题形式，去掉这部分
             answer = answer[match.end():].lstrip()
 
     return answer.strip()
 
 
-def generate_answer(query: str, contexts: list[str], max_context_chars: int = 4000) -> dict:
-    """Qwen 生成最终回答（加载→用→释放）"""
-    llm = _load_llm(n_ctx=5000)
-    try:
-        combined = ''
-        count = 0
-        for i, ctx in enumerate(contexts):
-            entry = f'[片段{i+1}] {ctx}\n\n'
-            if len(combined) + len(entry) > max_context_chars:
-                break
-            combined += entry
-            count += 1
+@mlflow.trace(name="qwen_generate", span_type="LLM")
+def generate_answer(query: str, contexts: list[str], max_context_chars: int = 700) -> dict:
+    """Qwen 生成最终回答（加载→用→释放）, 只喂最相关的1段，避免垃圾干扰"""
+    llm = _load_llm(n_ctx=2048)
+    combined = ''
+    count = 0
+    for i, ctx in enumerate(contexts):
+        # 跳过含 HTML 表格、URL 比例过高的垃圾片段
+        clean = ctx
+        # 去掉冗余 URL
+        clean = re.sub(r'https?://\S+', '', clean)
+        entry = f'{clean}\n\n'
+        if len(combined) + len(entry) > max_context_chars:
+            break
+        combined += entry
+        count += 1
 
-        messages = [
-            {'role': 'system', 'content': ANSWER_SYSTEM},
-            {'role': 'user', 'content': ANSWER_USER.format(context=combined, query=query)},
-        ]
-        out = llm.create_chat_completion(messages=messages, max_tokens=800, temperature=0.2)
-        answer = out['choices'][0]['message']['content'].strip()
+    messages = [
+        {'role': 'system', 'content': ANSWER_SYSTEM},
+        {'role': 'user', 'content': ANSWER_USER.format(context=combined, query=query)},
+    ]
+    out = llm.create_chat_completion(messages=messages, max_tokens=600, temperature=0.1)
+    answer = out['choices'][0]['message']['content'].strip()
 
-        # 后处理兜底: 强制移除禁用词 + 移除重复问题
-        answer = _sanitize_answer(answer, query)
-    finally:
-        _release(llm, "Qwen(generate)")
+    # 后处理兜底: 强制移除禁用词 + 移除重复问题
+    answer = _sanitize_answer(answer, query)
 
     return {
         'answer': answer,
@@ -481,13 +475,10 @@ CLARIFY_PROMPT = """你是公司客服，用户的问题比较模糊，需要追
 def generate_clarification(query: str, history: list) -> str:
     """生成追问，引导用户提供更多信息（加载→用→释放）"""
     llm = _load_llm()
-    try:
-        history_str = '\n'.join([f"用户: {m['q']}\n助手: {m['a']}" for m in history[-3:]])
-        messages = [{'role': 'user', 'content': CLARIFY_PROMPT.format(query=query, history=history_str)}]
-        out = llm.create_chat_completion(messages=messages, max_tokens=150, temperature=0.3)
-        result = out['choices'][0]['message']['content'].strip()
-    finally:
-        _release(llm, "Qwen(clarify)")
+    history_str = '\n'.join([f"用户: {m['q']}\n助手: {m['a']}" for m in history[-3:]])
+    messages = [{'role': 'user', 'content': CLARIFY_PROMPT.format(query=query, history=history_str)}]
+    out = llm.create_chat_completion(messages=messages, max_tokens=150, temperature=0.3)
+    result = out['choices'][0]['message']['content'].strip()
     return result
 
 
@@ -518,46 +509,98 @@ def format_faq_context(bm25_results: list) -> list:
 RERANK_THRESHOLD = 0.15
 
 
+def _boost_keyword_match(query: str, results: list) -> None:
+    """
+    关键词命中检测：如果 FAQ 的 keywords 字段命中用户 query 中的词，
+    且当前置信度 < 0.5，则提升至 0.5
+    解决「用户问题精准命中 FAQ 关键词，但 BM25 分数偏低」的问题
+    """
+    query_tokens = set(t.strip().lower() for t in jieba.cut(query) if len(t.strip()) >= 1)
+    engine = get_bm25_engine()
+    for r in results:
+        if r.get('type') != 'faq':
+            continue
+        fid = r.get('faq_id', '')
+        faq_info = engine.faq_map.get(fid, {})
+        faq_kw = faq_info.get('keywords', '')
+        if not faq_kw:
+            continue
+        # FAQ 的关键词与用户 query 分词取交集
+        faq_kw_set = set(k.strip().lower() for k in faq_kw.replace('，', ' ').replace(',', ' ').split())
+        hit = bool(query_tokens & faq_kw_set)
+        if hit and r['confidence'] < 0.5:
+            r['confidence'] = max(r['confidence'], 0.5)
+            r['keyword_boosted'] = True
+
+
+@mlflow.trace(name="rag_search", span_type="CHAIN")
 def search_once(query: str) -> dict:
     """
     单次检索（不含追问循环）
-    返回: {status, answer/clarify_msg, contexts, stages, analysis}
+    返回: {status, answer/clarify_msg, contexts, stages}
     status: 'answered' | 'no_result'
     """
     t_start = time.time()
     trace = {'query': query, 'stages': {}}
 
-    # 阶段1: 分析
+    # 阶段1: BM25 双路检索 (原句 + 关键词 各自 top_k, RRF 融合)
     t0 = time.time()
-    analysis = analyze_query(query)
-    trace['stages']['analyze'] = {
-        'time': round(time.time() - t0, 2),
-        'keywords': analysis['keywords'],
-        'intent': analysis['intent'],
-        'expanded_query': analysis['expanded_query'],
-    }
 
-    # 阶段2: BM25
-    t0 = time.time()
-    bm25_results = search_bm25(analysis['keywords'], top_k=3)
+    # 路1: 用户原句检索
+    bm25_raw = search_bm25(query, top_k=4)
+
+    # 路2: jieba 提取关键词检索 (去停用词, 取实义词)
+    _stop_words = {'你们', '这个', '那个', '怎么', '什么', '为什么', '吗', '呢', '吧', '啊',
+                   '的', '了', '是', '有', '我', '你', '他', '她', '它', '们', '这', '那',
+                   '在', '不', '就', '都', '也', '还', '要', '会', '能', '可以', '一个'}
+    kw_tokens = [t for t in jieba.cut(query) if t.strip() not in _stop_words and len(t.strip()) >= 1]
+    bm25_kw = search_bm25(' '.join(kw_tokens), top_k=4) if kw_tokens else []
+
+    # RRF 融合 (Reciprocal Rank Fusion, k=60)
+    RRF_K = 60
+    rrf_scores = {}
+    rrf_details = {}
+    for rank, r in enumerate(bm25_raw):
+        rid = r.get('faq_id') or r.get('chunk_id', '')
+        rrf_scores[rid] = rrf_scores.get(rid, 0) + 1.0 / (RRF_K + rank + 1)
+        rrf_details[rid] = r
+    for rank, r in enumerate(bm25_kw):
+        rid = r.get('faq_id') or r.get('chunk_id', '')
+        rrf_scores[rid] = rrf_scores.get(rid, 0) + 1.0 / (RRF_K + rank + 1)
+        if rid not in rrf_details:
+            rrf_details[rid] = r
+
+    # 按 RRF 分数排序, 注入 rrf_score
+    bm25_results = []
+    for rid, rrf in sorted(rrf_scores.items(), key=lambda x: -x[1]):
+        r = rrf_details[rid]
+        r['rrf_score'] = round(rrf, 4)
+        bm25_results.append(r)
+
+    # 关键词命中检测: FAQ.keywords ∩ query → confidence ≥ 0.5
+    _boost_keyword_match(query, bm25_results)
+
+    rrf_top1 = bm25_results[0]['rrf_score'] if bm25_results else 0.0
     bm25_top1_conf = bm25_results[0]['confidence'] if bm25_results else 0.0
     trace['stages']['bm25'] = {
         'time': round(time.time() - t0, 2),
-        'top_k': len(bm25_results),
+        'raw_count': len(bm25_raw),
+        'kw_count': len(bm25_kw),
+        'rrf_merged': len(bm25_results),
+        'rrf_top1': round(rrf_top1, 4),
         'top1_confidence': bm25_top1_conf,
         'results': [{'id': r.get('faq_id') or r.get('chunk_id', ''),
                       'type': r.get('type', 'faq'),
                       'question': r.get('question', r.get('source', '')),
-                      'confidence': r['confidence']} for r in bm25_results],
+                      'confidence': r['confidence'],
+                      'rrf': r.get('rrf_score', 0)} for r in bm25_results[:4]],
     }
 
-    # 决策: 是否需要向量检索
-    # BM25 置信度 > 0.4 时直接用 BM25 结果，不走向量检索
-    BM25_DIRECT_THRESHOLD = 0.4
-    need_vector = bm25_top1_conf < BM25_DIRECT_THRESHOLD
+    # 决策: conf ≥ 0.5 → 跳过向量, 直通 Qwen (RRF 只管排名融合)
+    need_vector = bm25_top1_conf < 0.5
     trace['stages']['decision'] = {
         'bm25_top1_conf': bm25_top1_conf,
-        'threshold': BM25_DIRECT_THRESHOLD,
+        'conf_threshold': 0.5,
         'go_vector': need_vector and not SKIP_VECTOR,
     }
 
@@ -565,32 +608,25 @@ def search_once(query: str) -> dict:
 
     if need_vector and not SKIP_VECTOR:
         try:
-            # 阶段3: 向量粗排
+            # 阶段2: 向量粗排
             t0 = time.time()
-            query_for_vector = analysis['expanded_query']
-            vector_results = search_vector(query_for_vector, top_k=10)
+            vector_results = search_vector(query, top_k=6)
             trace['stages']['vector_search'] = {
                 'time': round(time.time() - t0, 2),
-                'query_used': query_for_vector,
+                'query_used': query,
                 'candidates': len(vector_results),
             }
 
-            # 阶段4: 去重 + 精排
+            # 阶段4: 精排 — BM25 低分时只用向量结果，不混入 BM25
             t0 = time.time()
-            all_candidates = []
-            # BM25 结果也参与精排
-            faq_contexts = format_faq_context(bm25_results)
-            for i, r in enumerate(bm25_results):
-                all_candidates.append({'content': faq_contexts[i], 'source': 'faq', 'bm25_conf': r['confidence']})
-            for r in vector_results:
-                all_candidates.append(r)
+            all_candidates = list(vector_results)  # 纯向量检索结果
 
             unique_candidates = deduplicate(all_candidates)
             # 限制候选数量，提高 Reranker 速度
             max_candidates = 10
             if len(unique_candidates) > max_candidates:
                 unique_candidates = unique_candidates[:max_candidates]
-            reranked = rerank(query, unique_candidates, top_k=3)
+            reranked = rerank(query, unique_candidates, top_k=2)
             trace['stages']['rerank'] = {
                 'time': round(time.time() - t0, 2),
                 'before_dedup': len(all_candidates),
@@ -606,19 +642,16 @@ def search_once(query: str) -> dict:
             else:
                 final_contexts = []
                 trace['stages']['rerank']['filtered'] = 'all below threshold'
-        except (MemoryError, OSError, RuntimeError) as e:
-            # 内存不足无法加载向量模型，降级为 BM25-only
+        except (MemoryError, OSError, RuntimeError, ModuleNotFoundError, ImportError) as e:
+            # 模型加载失败，降级为 BM25-only
             print(f"[Pipeline] 向量模型加载失败({e})，降级为 BM25-only")
-            final_contexts = format_faq_context(bm25_results)
-            trace['stages']['vector_search'] = {'skipped': True, 'reason': f'memory_error: {e}'}
+            final_contexts = format_faq_context(bm25_results[:3])
+            trace['stages']['vector_search'] = {'skipped': True, 'reason': f'error: {e}'}
             trace['stages']['rerank'] = {'skipped': True, 'reason': 'fallback to BM25-only'}
     else:
-        # BM25 置信度足够或跳过向量检索，格式化 FAQ 内容给 Qwen 整合
-        final_contexts = format_faq_context(bm25_results)
-        if SKIP_VECTOR and need_vector:
-            trace['stages']['rerank'] = {'skipped': True, 'reason': 'SKIP_VECTOR=True, vector search disabled'}
-        else:
-            trace['stages']['rerank'] = {'skipped': True, 'reason': 'BM25 confidence sufficient, context passed to Qwen'}
+        # BM25 直通: FAQ top 3 (BM25 不再检索 chunk)
+        final_contexts = format_faq_context(bm25_results[:3])
+        trace['stages']['rerank'] = {'skipped': True, 'reason': 'BM25 confidence sufficient, FAQ-first filtering'}
 
     # 判断是否有有效上下文
     has_context = bool(final_contexts) and any(len(c.strip()) > 20 for c in final_contexts)
@@ -641,7 +674,7 @@ def search_once(query: str) -> dict:
     trace['status'] = 'answered'
     trace['answer'] = gen_result['answer']
     trace['contexts'] = final_contexts
-    trace['analysis'] = analysis
+    trace['keywords_boosted'] = any(r.get('keyword_boosted') for r in bm25_results)
     trace['total_time'] = round(time.time() - t_start, 2)
 
     # 释放中间结果内存
@@ -746,7 +779,7 @@ def merge_answers(questions: list, sub_results: list) -> dict:
 
     if no_result_parts:
         missed = '、'.join(no_result_parts)
-        merged += f"\n\n---\n注：关于「{missed}」在现有文档中未找到相关信息。"
+        merged += f"\n\n---\n关于「{missed}」，这个问题需人工回复哈"
 
     return {
         'status': 'answered',
@@ -793,7 +826,7 @@ DOC_TOPICS = [
     '级别', '一级', '二级', '三级', '奖励', '惩罚', '修正',
     '冬眠', '使命', '理念', '模式', 'O2O', '机制', '保障',
     '透明', '进度', '岗位', '产品经理', '技术', '前端', '测试',
-    '工资', '薪资', '底薪', '收益', '赚钱', '利润', '成本', '费用', '投资', '交钱', '费用',
+    '工资', '薪资', '底薪', '收益', '赚钱', '利润', '成本', '费用', '投资', '交钱', '费用', '风险',
     '回购', '赎回', '挂靠', '兼职', '全职', '灵活就业',
     '介绍', '简介', '背景', '情况', '大概', '基本', '简述',
     '271原则', '分红方式', '分红权时间', '出资比例',
@@ -801,6 +834,25 @@ DOC_TOPICS = [
     '阶段', '初衷', '事宜', '签约流程', '沟通流程',
     '远程', '居家', '在家', '兼职', '全职', '团队', '人数', '规模',
 ]
+
+
+# "下一步" 相关提问 → 引导加企业微信
+NEXT_STEP_REPLY = '请加企业微信详聊，发相关资料~'
+
+NEXT_STEP_PATTERNS = [
+    '下一步', '接下来', '然后呢', '然后做什么', '我要做什么',
+    '需要我做什么', '需要做什么', '怎么做', '如何加入', '如何参与',
+    '怎么加入', '怎么参与', '加入流程', '签约流程', '怎么签约',
+    '如何签约', '联系谁', '怎么联系', '如何联系', '加微信',
+]
+
+
+def _is_next_step_query(query: str) -> bool:
+    """检测是否为 '下一步做什么' 类提问"""
+    for pattern in NEXT_STEP_PATTERNS:
+        if pattern in query:
+            return True
+    return False
 
 
 def is_query_relevant(query: str) -> bool:
@@ -884,24 +936,23 @@ def detect_auto_attach(query: str, sent_files: set) -> list[str]:
 
 # ==================== Session 管理 ====================
 
-MAX_TURNS = 10  # 滑动窗口: 最多保留10轮
+MAX_TURNS = 5  # 滑动窗口: 最多保留5轮
 
 # 用户接入时自动发送的欢迎语
 WELCOME_MSG = (
-    '你好，先做基本说明，细节可再问：\n'
-    '我们以O2O模式运营自研互联网项目，采用全员合伙制 + GitLab远程协作 + 金士顿自由文化，不做外包，无需出资。'
-    '现有40余人团队（含12位资深成员），正招聘产品、Java架构、算法、APP开发、测试运维等岗位。'
-    '收益完全与项目绑定：需等项目产生盈利后方可分红（无底薪），分红期至法定退休年龄,'
-    '不承诺盈利，最坏情况为劳务无回报（风险已隔离）。公司承担千万内启动资金，分红后台透明，逾期付滞纳金。\n'
-    '目前支持远程兼职(后期如果分红大于你的本职可以再协商全职)、时间自主；全职也可居家/边旅行边工作。有意可找我要《合作模式简介》。'
-    '首先索要《合作模式简介》→ ①看后认可模式 → 索《项目简介》→ ②有兴趣 → 索《入伙合同》→ '
-    '③沟通条款 → ④明确签约意向 → ⑤你提交简历和做过的相关项目资料 → '
-    '⑥进行技术审核(3天内会联系你) → ⑦视频面谈 → ⑧提交签约资料 → ⑨线上签合同 → ⑩入群开展工作。'
+    '你好!先做基本说明，细节可再问哈:\n'
+    '我们是谁：自研互联网项目，O2O模式，40余人团队（含12位资深成员）。全员合伙制，远程协作，文化自由，非外包，无需出资。\n\n'
+    '收益方式：收益完全与项目绑定，需等项目产生盈利后方可分红,分红至法定退休年龄。分红透明可查，逾期付滞纳金。项目不承诺盈利，最坏情况为劳务无回报(无工资)\n\n'
+    '当前招聘：产品、Java架构、算法、APP开发、测试运维等。\n\n'
+    '工作形式：远程兼职，时间自主。\n\n'
+    '加入流程（共10步）：\n'
+    '索《合作模式简介》→认可后索《项目简介》→有意向索《入伙合同》→沟通条款→明确意向后提交简历+项目资料→技术审核（3天内联系）→视频面谈→提交签约资料→线上签约→入群工作。\n\n'
+    '有兴趣请加企业微信，先要《合作模式简介》，细节随时问我哈。'
 )
 
 # 每次回答结尾追加的引导语
 FOLLOW_UP_MSG = (
-    '\n\n还有什么想了解的吗？如果觉得合适的话，可以先看看《合作模式简介》，了解完咱们再聊下一步~'
+    '\n\n还有什么想了解的吗？如果觉得合适的话，可以加企微发相关资料~'
 )
 
 
@@ -910,7 +961,7 @@ class RAGSession:
     用户会话管理
     - session_id 隔离
     - 对话记录持久化到 data/use/{session_id}.txt (仅问答内容)
-    - 滑动窗口 10 轮
+    - 滑动窗口 5 轮
     - 追问循环 (最多2次)
     - 人工触发
     - 新用户自动发送欢迎语
@@ -1065,6 +1116,19 @@ class RAGSession:
         对话流程：意图识别 → 检索 → (无结果)追问 → 用户补充 → 再检索 → (仍无果)触发人工
         max_clarify: 最多追问次数，超过触发人工
         """
+        # 快速路径: "下一步做什么" → 引导加企业微信
+        if _is_next_step_query(query):
+            self._add_msg('user', query)
+            reply = NEXT_STEP_REPLY
+            self._add_msg('assistant', reply)
+            self.clarify_count = 0
+            return {
+                'status': 'answered',
+                'answer': reply,
+                'need_human': False,
+                'session_id': self.session_id,
+            }
+
         # 边界检测
         if not is_query_relevant(query):
             self._add_msg('user', query)

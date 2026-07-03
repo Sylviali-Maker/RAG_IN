@@ -5,7 +5,6 @@
 """
 import time
 import threading
-from functools import lru_cache
 
 
 class QueryCache:

@@ -32,7 +32,8 @@ SYNONYM_MAP = {
     "进度": "项目进度", "截止": "项目进度", "拖延": "项目进度",
     "背景": "公司背景", "简介": "公司简介", "介绍": "公司简介",
     "退出": "退伙", "退出机制": "退伙", "怎么退": "退伙", "想退": "退伙",
-    "没有底薪": "底薪", "无底薪": "底薪", "不发工资": "工资",
+    "没有底薪": "底薪", "无底薪": "底薪", "不发工资": "底薪", "没有工资": "底薪", "工资": "底薪薪资", "底薪": "工资",
+    "模式": "合作模式 公司模式", "怎么合作": "合作模式", "运作": "合作模式",
 }
 
 
@@ -170,9 +171,12 @@ class SearchEngine:
 
         results = []
         SCALE = 15.0
+        CHUNK_CONFIDENCE_THRESHOLD = 0.2  # 过滤低相关性 chunk
         for row in rows:
             raw_score = -row['raw_score']  # 取反，越大越好
             confidence = round(raw_score / SCALE, 3)
+            if confidence < CHUNK_CONFIDENCE_THRESHOLD:
+                continue
             results.append({
                 'chunk_id': row['chunk_id'],
                 'source': row['source'],

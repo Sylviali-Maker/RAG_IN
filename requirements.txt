@@ -1,15 +1,34 @@
-# RAG_IN 项目依赖
+# RAG_IN 项目完整依赖
 
-# === 现有模块依赖 ===
-flask                  # Web API (api.py)
-fastapi                # Web API (api_fastapi.py)
-uvicorn                # ASGI 服务器 (api_fastapi.py)
-pydantic               # 数据模型 (api_fastapi.py)
-jieba                  # 中文分词 (search_engine.py, init_db.py)
-rank_bm25              # BM25 评估 (eval_bm25.py)
-olefile                # .doc 二进制解析 (parser/extract_hzhz.py)
+# === 可观测性 ===
+mlflow>=3.0                     # 全链路追踪 + 可视化仪表盘
 
-# === 文档智能解析 (document_intelligence_splitter) ===
-unstructured[all-docs] # 版面感知解析：PDF/DOCX/MD/PPTX 等
-python-docx            # DOCX 解析（unstructured 可选依赖）
-pdf2image              # PDF 图像转换（hi_res 策略需要）
+# === Web 框架 ===
+fastapi                         # REST API (api_fastapi.py)
+uvicorn                         # ASGI 服务器
+pydantic                        # 请求/响应模型
+
+# === 检索引擎 ===
+jieba                           # 中文分词 + FTS5 检索
+chromadb                        # 向量数据库
+rank-bm25                       # BM25 评估
+
+# === LLM 推理 ===
+llama-cpp-python                # Qwen2.5-1.5B GGUF CPU 推理
+
+# === Embedding 向量化 ===
+optimum[onnxruntime]            # ONNX int8 模型加载 (bge-base-zh-v1.5)
+transformers                    # AutoTokenizer + 模型工具
+sentence-transformers           # CrossEncoder (bge-reranker-v2-m3 精排)
+numpy                           # 向量计算
+
+# === 监控 (可选) ===
+psutil                          # 进程内存监控
+
+# === 数据解析 ===
+olefile                         # .doc 二进制解析 (parser/extract_hzhz.py)
+
+# === 文档智能解析 (document-intelligence-splitter) ===
+unstructured[all-docs]          # 版面感知解析：PDF/DOCX/MD/PPTX 等
+python-docx                     # DOCX 解析
+pdf2image                       # PDF 图像转换 (hi_res 策略)
