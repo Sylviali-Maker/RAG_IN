@@ -497,3 +497,21 @@
     - api_fastapi.py: 补充前端 HTML 服务 + /eval BM25 评测实现
     - 启动方式: python start_fastapi.py 或 python -m rag_in
     - 访问: http://127.0.0.1:8000 (前端) | /docs (接口文档) | /rag/status (状态)
+
+36. 完成: 死代码与冗余代码清理 (2026-07-04)
+    - rag_pipeline.py:
+      - 移除 _release() 空函数及 5 处 try/finally 调用点 (analyze_query/search_vector/rerank/generate_answer/generate_clarification)
+      - 移除未使用的 _model_lock (threading.Lock)
+      - 添加顶层 import jieba，移除 _boost_keyword_match / search_once 中的内联重复导入
+      - 移除 _sanitize_answer / generate_answer 中的内联重复 import re
+    - eval_pipeline.py:
+      - 移除 11 个未使用导入: check_no_crash, check_latency, search_vector, deduplicate, rerank,
+        search_once, warmup, RERANK_THRESHOLD, ANSWER_SYSTEM, ANSWER_USER, FOLLOW_UP_MSG
+    - cache_manager.py: 移除未使用的 from functools import lru_cache
+    - api_fastapi.py: 移除定义但未使用的 PROJECT_ROOT
+    - 删除废弃脚本 (8个):
+      - debug_analyze.py, debug_expand.py, debug_exit.py, debug_search_once.py (一次性调试脚本)
+      - cleanup.py, cleanup_check.py (与RAG无关的系统清理工具)
+      - rag_in/chunk_contract.py (被 document-intelligence-splitter skill 替代)
+      - quantize_bge.py (针对已弃用的 BGE-M3 模型)
+    - 代码净减少: ~120 行 (空函数+调用点+重复导入+废弃代码)
