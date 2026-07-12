@@ -1,0 +1,552 @@
+进度:
+
+1. 完成: 合作模式数据集 json 的构建
+   - 文件: rag_in/output/hzhz_parsed.json
+   - 22 个 FAQ 问题, 123 个 answer_points
+   - 解析器: rag_in/parser/extract_hzhz.py (olefile 方案)
+   - 每个 FAQ 包含 id, page, question, keywords, answer_points
+
+2. 完成: 使用 BM25 快速验证数据 json 集的质量
+   - 文件: rag_in/eval_bm25.py
+   - 96 条变体查询 (22 问题 × 4-5 条口语化变体)
+   - 结果: Top-1=74.0%, Top-3=95.8% (带同义词扩展+keywords)
+
+3. 完成: hzhz_parsed.json 导入 sqlite + FTS5 全文索引
+   - 文件: rag_in/init_db.py, rag_in/output/faq.db
+   - 表结构:
+     - faq (22 行): id PK, page, question, keywords
+     - answer_points (123 行): point_id PK, faq_id FK+INDEX, seq, content
+     - faq_fts (22 行): FTS5 虚拟表, 存 jieba 分词后的文本
+   - 索引:
+     - faq.id: B-tree PRIMARY KEY
+     - answer_points.point_id: B-tree PRIMARY KEY
+     - answer_points.faq_id: B-tree INDEX (idx_ap_faq)
+     - faq_fts: FTS5 倒排索引 (unicode61 tokenizer, 按空格分词)
+   - FTS5 检索方式: jieba 分词 → OR 拼接 → faq_fts MATCH → bm25() 排名
+
+4. 完成: 检索 API 接口 (已迁移到 SQLite FTS5)
+   - 文件: rag_in/search_engine.py (FTS5 检索引擎), rag_in/api.py (Flask API)
+   - POST /search: 接收 query, 从 SQLite FTS5 检索, 返回 top-k + 置信度
+   - GET /eval: 跑完整评测集, 返回自动化指标
+   - 检索流程 (全部在 SQLite 内完成):
+     1. 同义词扩展 (SYNONYM_MAP)
+     2. jieba 分词 → OR 拼接为 FTS5 查询
+     3. faq_fts MATCH 检索
+     4. bm25() 排名 (SQLite 内置, 负数越小越好)
+     5. 归一化 conf=score/15, 阈值过滤 conf<0.2
+   - 自动化指标 (FTS5):
+     - 覆盖率: 96.9% (93/96)
+     - Top-1: 精确率 78.5%, 召回率 76.0%
+     - Top-3: 精确率 90.3%, 召回率 87.5%
+     - 满分问题 (9): Q2 Q6 Q7 Q8 Q9 Q11 Q18 Q20 Q21
+   - 对比 Python BM25: Top-1 精确率提升 2.7% (75.8→78.5), 可扩展性大幅提升
+
+5. 完成: 文档智能解析 Skill (document-intelligence-splitter)
+   - Skill 文件: .claude/skills/document-intelligence-splitter/SKILL.md
+   - Python 脚本: .claude/skills/document-intelligence-splitter/scripts/document_intelligence_splitter.py
+   - 依赖: unstructured[all-docs] + LibreOffice (已安装)
+   - 切块策略: 表格原子化(HTML) + 正文递归切分(1536字符, 150重叠)
+   - 解析结果:
+     - 合同 (contract_chunks.json): 27 chunks (19 文本 + 8 表格)
+     - 项目简介 (project_intro_chunks.json): 7 chunks (5 文本 + 2 表格)
+     - 分红基数 (fenhong_jishu_chunks.json): 6 chunks (2 文本 + 4 表格)
+     - 分红方式 (fenhong_fangshi_chunks.json): 11 chunks (11 文本)
+   - 合计: 51 chunks, 14 个表格以 HTML 原子化保留
+
+6. 完成: Chunk 质量验证 + BM25 检索评测
+   - 文件: rag_in/eval_chunks.py
+   - 质量检查: 0 空内容, 1 过短("㈢其他；"), 0 过长
+   - BM25 检索指标 (17 条评测查询):
+     - 覆盖率 Top-5: 100.0%
+     - Top-1 精确率: 100.0%
+     - Top-3 精确率: 100.0%
+   - 注意: 测试查询为关键词直球命中,口语化查询需 embedding 支持
+
+7. 完成: Embedding 语义检索评测 (轻量模型)
+   - 文件: rag_in/eval_embedding.py
+   - 模型: infgrad/stella-base-zh-v3-1792d (约100MB, CPU推理)
+   - 方式: sentence-transformers 编码 + NumPy 暴力余弦
+   - 结果 (15条评测查询):
+     - Top-1: 66.7%, Top-3: 80.0%, Top-5: 80.0%
+     - 3个失败: 冬眠机制、公司做什么、分红相关 (口语→术语映射弱)
+   - 结论: stella-base 对口语化查询语义映射不足,需更强模型或 rerank
+
+8. 完成: Chunk Health 三层评估体系 + pytest CI
+   - 文件: rag_in/chunk_health.py (三层评估脚本), rag_in/test_chunk_health.py (pytest CI)
+   - L1 物理层: 51 chunks, 6个问题(1过短+1无意义+4过长表格)
+   - L2 语义完整性: 5/51 chunk 脱离上下文不可理解 (4过长稀释+1无意义)
+   - L2 Oracle Recall: 17/17 期望块全部存在 ✅
+   - L3 检索沙箱: Top-1=29.4%, Top-3=41.2%, Top-5=47.1%
+   - pytest CI: 13 个测试全部通过
+     - L1: 7 tests (空内容/无意义/截断/过短/过长/平均长度/总数)
+     - L2: 4 tests (Oracle Recall存在性/覆盖率/截断残留/语义完整性)
+     - L3: 2 tests (Top-3≥35%, Top-5≥40%)
+   - 待优化: embedding 模型升级, Top-3 目标 90%+
+
+9. 完成: Chunk 边界修复 + 快速验证工具
+   - 文件: .claude/skills/document-intelligence-splitter/scripts/document_intelligence_splitter.py (新增后处理)
+   - 修复策略: 句子边界感知切分 + 过短碎片合并
+     - _fix_boundaries(): 检测结尾截断(chunk以逗号/冒号等结尾),从尾部向前找句号/分号处重新切割
+     - 碎片合并: <50字符的非表格 chunk 自动合并到前一个 chunk
+   - 效果:
+     - 可疑边界切割: 27.5% → 6.0% (改善 73%)
+     - 分红基数 chunk 数: 6→5 ("㈢其他；"无意义碎片被合并)
+     - 总 chunk 数: 51→50
+   - BM25 指标同步提升 (边界修复后关键词命中更准):
+     - Top-1: 35.3% → 41.2% (+5.9%)
+     - Top-3: 64.7% → 76.5% (+11.8%)
+     - 关键词覆盖率: 82.4% → 88.2% (+5.8%)
+   - 快速验证工具: rag_in/quick_validate.py
+     - BM25 检索验证 (零模型依赖)
+     - 关键词覆盖率检查
+     - TF-IDF 冗余检测 (高相似块对 3.9%)
+     - Chunk 边界快照
+   - pytest CI: 13/13 全部通过
+   - Oracle 查询索引已同步更新 (chunk_health.py, test_chunk_health.py, quick_validate.py)
+
+10. 完成: BGE-M3 Embedding + Hybrid 检索评测
+    - 文件: rag_in/eval_bge_dense.py (dense), rag_in/eval_bge_hybrid.py (hybrid), rag_in/eval_bge_rerank2.py (rerank)
+    - 模型: BAAI/bge-m3 (568M, 1024维, FlagEmbedding)
+    - 方案对比:
+      | 方案 | Top-1 | Top-3 | Top-5 |
+      | stella-base(旧) | 29.4% | 41.2% | 47.1% |
+      | BGE-M3 Dense | 29.4% | 47.1% | 52.9% |
+      | BGE-M3 Hybrid(sparse+dense) | 52.9% | 76.5% | 82.4% |
+      | Hybrid+Rerank(max512) | 47.1% | 76.5% | 82.4% |
+      | Hybrid+Rerank(max2048) | 41.2% | 70.6% | 82.4% |
+    - 最终方案: BGE-M3 Hybrid (sparse+dense 融合, alpha=0.6)
+      - Top-1 提升 80% (29.4→52.9%), Top-3 提升 86% (41.2→76.5%)
+      - Reranker (bge-reranker-v2-m3) 在此数据集不适用(CPU太慢+长文本截断)
+    - BGE-M3 核心优势: sparse(关键词) + dense(语义) 三合一, 8192 token 上下文
+    - 评测查询已修正 (Oracle 标注优化)
+    - 待优化: Oracle 标注继续完善, 查询扩展(口语→术语映射)
+
+11. 完成: Oracle 标注全面修正 + 评测指标重跑
+    - 问题: 17条Oracle查询中9条期望chunk标注错误(人工标注未验证)
+    - 工具: verify_annotations.py (关键词搜索+内容预览,逐条人工确认)
+    - 修正内容:
+      | 查询 | 旧标注 | 新标注 | 修正原因 |
+      |------|--------|--------|----------|
+      | 合伙人的保密义务 | [4,5] | [3,4] | chunk3才有保密义务标题 |
+      | 惩罚措施有哪些 | [13,14,15] | [12,13,14,15] | chunk12含惩罚措施开头 |
+      | 退伙时分红怎么处理 | [5] | [40,43] | chunk5是竞业禁止,40/43才是退伙分红 |
+      | 团队使命是什么 | [9] | [5] | chunk9是初衷期望,chunk5有团队使命标题 |
+      | 甲方的权利和义务 | [3] | [2,3] | chunk2也有甲方权责内容 |
+      | 乙方的权利和义务 | [4] | [3,4] | chunk3也有乙方权责内容 |
+      | 公司做什么项目 | [33,34] | [27,31] | chunk31是项目简介表格 |
+      | 分红基数包括哪些 | [35] | [34,35] | chunk34是分红基数文档 |
+      | 分红比率怎么定 | [46,47] | [39,40] | chunk39/40才是分红比率内容 |
+      | 不同级别的分红比率 | [46] | [43] | chunk43有级别分红表格 |
+      | 修正措施是什么 | [47] | [12,48] | chunk12有修正措施通用部分 |
+    - 同步文件: chunk_health.py, test_chunk_health.py, eval_bge_hybrid.py, quick_validate.py
+    - 重跑指标对比 (修正后):
+      | 指标 | 修正前 | 修正后 | 提升 |
+      |------|--------|--------|------|
+      | BM25 Top-1 | 41.2% | 70.6% | +29.4% |
+      | BM25 Top-3 | 76.5% | 88.2% | +11.7% |
+      | BGE-M3 Hybrid Top-1 | 52.9% | 76.5% | +23.6% |
+      | BGE-M3 Hybrid Top-3 | 76.5% | 88.2% | +11.7% |
+      | BGE-M3 Hybrid Top-5 | 82.4% | 94.1% | +11.7% |
+      | 关键词覆盖率 | 88.2% | 100% | +11.8% |
+    - 教训: Oracle标注必须用工具验证,不能人工猜测
+    - pytest CI: 13/13 全部通过
+    - 待优化: 查询扩展(口语→术语映射), Top-1 目标 85%+
+
+12. 完成: RAGAS 评测 + 查询扩展验证
+    - 文件: rag_in/eval_ragas.py (RAGAS NonLLM 指标), rag_in/eval_query_expansion.py (同义词扩展)
+    - RAGAS 指标 (BGE-M3 Hybrid, NonLLM, 17条查询):
+      - Context Precision: 0.752 (top-5 中平均 3.76 个相关)
+      - Context Recall: 0.853 (85% 的期望块被召回)
+      - 12/17 查询 recall=1.0, 3条 partial, 1条完全 miss
+    - 查询扩展效果 (BM25 同义词映射):
+      - Top-1: 70.6% → 76.5% (+1)
+      - Top-3: 88.2% → 94.1% (+1)
+      - Top-5: 88.2% → 94.1% (+1)
+      - 修复: "退伙时分红" Top-3 ✅, "不同级别的分红比率" Top-1 ✅
+    - 弱查询分析:
+      - "分红比率怎么定" 仍 miss (期望 chunk[39,40], BM25 命中 chunk[41,17])
+      - 根因: 口语→术语映射弱 + 语义漂移
+
+13. 完成: Qwen2.5-1.5B-Instruct 本地部署
+    - 模型: Qwen/Qwen2.5-1.5B-Instruct (GGUF Q4_K_M, 1066MB)
+    - 来源: ModelScope (modelscope.cn), 绕过 HuggingFace SSL 问题
+    - 路径: C:\Users\sylvia\.cache\modelscope\Qwen\Qwen2.5-1.5B-Instruct-GGUF\qwen2.5-1.5b-instruct-q4_k_m.gguf
+    - 运行时: llama-cpp-python 0.3.28 (预编译 wheel, 绕过 Windows 长路径限制)
+    - 性能 (CPU, 4线程):
+      - 模型加载: 1.3s
+      - 查询改写: 0.3-0.6s/条
+      - 回答生成: 0.5-1s/条
+    - safetensors 版无法在本机加载 (Windows 页面文件映射限制, error 1455)
+    - 用途:
+      - 查询改写/扩写 (口语→正式术语, 同义词补充)
+      - 基于检索上下文的回答生成
+    - 集成模块: rag_in/llm_service.py (rewrite_query + generate_answer)
+    - 配置: chunk_config.json 已更新 models 字段
+    - 待优化: 改写 prompt 调优 (当前偏保守), 与检索流程集成跑 RAGAS
+
+14. 完成: ChromaDB 向量库搭建
+    - 文件: rag_in/init_chroma.py (向量化+导入脚本), rag_in/chroma_db/ (向量库数据)
+    - 数据源: 5个文件 (4 chunk + 1 FAQ), 共 72 条
+      - contract_chunks.json: 27 条
+      - project_intro_chunks.json: 7 条
+      - fenhong_jishu_chunks.json: 5 条
+      - fenhong_fangshi_chunks.json: 11 条
+      - hzhz_parsed.json: 22 条 FAQ
+    - Embedding: infgrad/stella-base-zh-v3-1792d (1792维, sentence-transformers)
+      - BGE-M3 内存不足无法加载, 改用 stella-base-zh
+    - ChromaDB 配置:
+      - Engine: ChromaDB PersistentClient
+      - Collection: rag_bgem3
+      - Distance: cosine
+      - 存储路径: rag_in/chroma_db/
+    - 测试: "退伙时分红怎么处理" Top-3 命中分红相关 chunk ✅
+    - 配置已更新: chunk_config.json 新增 vector_db 字段
+
+15. 完成: 模型迁移到项目目录 + 下载保护 Hook
+    - 模型从 C 盘缓存迁移到 D 盘项目目录:
+      - d:\path\program\RAG_IN\models\bge-m3 (4.3GB)
+      - d:\path\program\RAG_IN\models\bge-reranker-v2-m3 (2.2GB)
+      - d:\path\program\RAG_IN\models\qwen2.5-1.5b-gguf (1.1GB)
+    - 已删除: stella-base-zh, Qwen safetensors, C 盘缓存
+    - 已更新路径: chunk_config.json, init_chroma.py, eval_bge_hybrid.py, eval_ragas.py, eval_bge.py, llm_service.py
+    - 下载保护 Hook (全局生效):
+      - 脚本: C:\Users\sylvia\.claude\hooks\check-download-target.py
+      - 规则1: 拦截大模型文件下载到 C 盘 (block)
+      - 规则2: 未指定明确目标路径的下载请求询问用户 (ask)
+      - 放行: 指定了 D/E 等非系统盘路径的命令
+      - 已配置: ~/.claude/settings.json 全局 PreToolUse hook
+      - 注意: python 命令需用 Anaconda 路径 (D:/path/ai_tool/Anaconda/python.exe), 系统 python 是 Windows Store 占位符
+      - 项目级 .claude/settings.local.json 已移除重复 hook
+
+16. 完成: RAG Pipeline 完整流水线 + Session 管理
+    - 文件: rag_in/rag_pipeline.py (核心流水线+Session), rag_in/llm_service.py (更新), rag_in/api.py (更新)
+    - 流水线: Qwen分析 → BM25/SQLite → (条件)BGE-M3向量粗排 → 去重 → Reranker精排 → Qwen生成
+    - 阶段详情:
+      1. Qwen2.5 分析: 提取 keywords + intent + expanded_query (JSON输出)
+      2. BM25/SQLite: SearchEngine 单例, jieba分词+同义词扩展, FTS5检索
+      3. 决策: top-1 置信度 < 0.8 → 走向量检索; ≥ 0.8 → BM25直通(也走Qwen整合)
+      4. BGE-M3 dense embedding + ChromaDB 粗排 top-10
+      5. 去重(前200字符) + bge-reranker-v2-m3 精排 top-3, reranker阈值0.15过滤
+      6. Qwen2.5 生成最终回答 (严格基于文档,自然语言整合输出)
+    - 新增特性:
+      - BM25 高置信度也走 Qwen 生成自然语言回答 (不直接返回原始FAQ)
+      - 无结果追问: 检索无结果时 Qwen 生成追问引导用户补充信息
+      - 追问循环: 最多追问2次, 超过触发人工客服
+      - Session 隔离: 每个用户 session_id, 对话记录持久化到 data/use/{session_id}.json
+      - 人工触发: 超过追问次数自动生成 _report.json 供人工客服查看
+      - 多轮上下文: 自动合并上一轮用户问题, 支持指代消解(如"我说的是不同级别")
+    - 性能 (预热后):
+      - BM25直通路径: ~4s (FAQ高置信度命中)
+      - 向量检索路径: ~25-49s (Qwen生成18s + 向量编码0.3s + ChromaDB 0.1s + 精排3-5s)
+    - 模型单例: Qwen GGUF + BGE-M3 + Reranker + SearchEngine + ChromaDB collection
+    - API:
+      - POST /search: 原有 BM25 检索 (不变)
+      - POST /rag: 单次 RAG 检索 (无session)
+      - POST /rag/chat: Session模式对话 (含追问+人工)
+      - GET /eval: 评测 (不变)
+    - warmup() 预热函数: 首次加载~4s, 后续查询无需重复加载
+    - 更新 (边界检测 + txt存储 + 滑动窗口 + 多问题拆分 + 内存管理):
+      - 边界检测: is_query_relevant() 用 DOC_TOPICS 关键词判断,不相关直接返回"请咨询相关问题"
+      - Session存储: data/use/{session_id}.txt, 仅保留"用户:xxx\n\n助手:xxx"格式
+      - 人工触发: clarify_count 跟踪追问次数,最多追问2次,超过返回 chat_log (txt路径) 给人工
+      - 滑动窗口: 固定10轮 (20条消息), 超出自动淘汰旧消息
+      - RERANK_THRESHOLD=0.15: reranker 精排后低于此分数视为不相关
+      - 多问题拆分: split_questions() 启发式拆分(问号/连接词/疑问词边界),search_sequential() 串行检索
+      - 回答风格: 同事口吻,不用"根据文档片段",口语化
+      - 内存管理:
+        - 线程安全单例: 双重检查锁 (threading.Lock)
+        - release_models(): 显式释放模型内存
+        - get_memory_usage(): 进程+系统内存监控 (需 psutil)
+        - gc.collect(): 检索完成后主动 GC
+        - 内存占用: ~5.5GB (BGE-M3 ~2GB + Reranker ~2GB + Qwen ~1GB)
+        - 系统16GB仅剩~1.2GB可用,内存紧张
+
+17. 完成: 边界检测 DOC_TOPICS 关键词补全
+    - 问题: "我想加入你们但不知道流程" 被边界检测拦截,因为 DOC_TOPICS 缺少"加入""流程"等关键词
+    - 根因: is_query_relevant() 用 DOC_TOPICS 关键词列表做匹配,"加入""流程""沟通""联系"等词未收录
+    - 修复: rag_in/rag_pipeline.py DOC_TOPICS 新增 12 个关键词
+      - 新增: '加入', '流程', '沟通', '联系', '洽谈', '对接', '步骤', '阶段', '初衷', '事宜', '签约流程', '沟通流程'
+    - 验证:
+      - "我想加入你们但不知道流程" → PASS ✅
+      - "怎么联系你们" → PASS ✅
+      - "签约流程是什么" → PASS ✅
+      - "今天天气怎么样" → BLOCKED ✅
+    - 设计取舍: 边界检测为宽松过滤,宁可放过不相关查询(由检索管道自然淘汰),不可误拦相关查询
+
+18. 完成: 新用户接入自动发送欢迎语
+    - 文件: rag_in/rag_pipeline.py (WELCOME_MSG + RAGSession), rag_in/api.py (API 响应)
+    - 欢迎语内容: 公司O2O模式+合伙制介绍+岗位+收益说明+远程工作
+    - 实现:
+      - WELCOME_MSG 常量定义在 rag_pipeline.py
+      - RAGSession.__init__ 自动写入欢迎语为第一条 assistant 消息
+      - is_new 标记: 新 session 首次响应时 API 额外返回 welcome 字段
+      - 滑动窗口始终保留首条欢迎语,不被淘汰 (max_msgs+1)
+    - API 响应: POST /rag/chat 新 session 首次返回 {status, answer, welcome, session_id, ...}
+
+19. 完成: 欢迎语精简 + 回答结尾引导语 + 文件意图识别 + 边界关键词补全
+    - 欢迎语: WELCOME_MSG 精简为 397 字 (原 788 字)
+    - 引导语: FOLLOW_UP_MSG 每次回答结尾自动追加签约流程
+    - 文件意图: FILE_INTENT_MAP + detect_file_intent() + _check_file_intent()
+      - 合作模式简介/项目简介/入伙合同/分红 (4种意图)
+      - sent_files 追踪已发文件,重复请求返回"已发送过了"
+      - 分红触发2个文件(分红基数+分红方式),去重逻辑正确
+    - API: GET /download/<filename> 文件下载端点, 响应 file_urls 字段
+    - 边界关键词: DOC_TOPICS 新增 12 个 (加入/流程/沟通/联系等)
+    - 旧测试文件归档到 rag_in/eval_archive/
+
+20. 完成: RAG Pipeline 全链路评估体系
+    - 文件: rag_in/eval_pipeline.py (评估主入口), rag_in/eval_cases.json (27条用例), rag_in/eval_assertions.py (断言函数)
+    - 测试用例: 8 标准FAQ + 5 文件意图 + 3 多问题拆分 + 6 边界 + 2 多轮上下文 + 3 压力测试
+    - 评估层级:
+      - L1 节点级: 边界检测/文件意图/多问题拆分/Qwen分析/BM25检索/Qwen生成
+      - L2 端到端: 标准FAQ(BM25+Qwen)/文件意图+去重/边界查询/多轮上下文
+      - L3 稳定性: 内存泄漏检测/线程安全验证
+      - L4 并发: 轻并发(2w/6r)/重并发(3w/10r)
+    - 输出: 文字版报告(eval_report.txt) + JSON报告(eval_report.json)
+    - 首次评估结果 (BM25路径, BGE-M3/Reranker 按需加载):
+      - L1 节点级: 26/30 (86.7%)
+        - 边界检测 6/6, 文件意图 5/5, 拆分 3/3, Qwen分析 5/5
+        - BM25 5/8 (3条口语化查询未命中期望FAQ), Qwen生成 2/3
+      - L2 端到端: 18/21 (85.7%)
+        - 文件意图 5/5, 边界 6/6
+        - 标准FAQ 6/8 (2条: "退伙时分红" Qwen用了禁用词, "不发工资" 缺关键词)
+        - 多轮上下文 1/2 (指代消解查询未命中期望关键词)
+      - L3 稳定性: 内存FAIL(BGE-M3加载导致+1818MB), 线程安全PASS
+      - L4 并发: 全部通过 (BM25并发无错误)
+    - 已知瓶颈:
+      1. Qwen 1.5B 偶尔不遵循 prompt (禁用词"根据文档")
+      2. BM25 对口语化查询排名不够准确
+      3. 多轮指代消解依赖上下文拼接,效果有限
+
+21. 完成: Qwen禁用词强制约束 + 前端RAG对话界面
+    - 禁用词修复:
+      - 双层约束: system+user消息分离 + _sanitize_answer()后处理兜底
+      - ANSWER_SYSTEM: 15条禁用词变体(根据文档/根据以上信息/基于文档等)
+      - FORBIDDEN_PHRASES: 15个禁用短语,前缀匹配+全文替换
+      - 评测结果: 10/10 通过率
+    - 前端重写: index.html 从BM25搜索改为RAG对话界面
+      - 对话气泡、Session管理、欢迎消息、文件下载链接
+      - 对接 POST /rag/chat 接口
+
+22. 完成: 模型内存优化(按需加载+用完释放)
+    - 问题: Qwen(1GB)+BGE-M3(2GB)+Reranker(1.5GB)=4.5GB > 3.2GB可用,导致segfault
+    - 解决方案:
+      - 按需加载+用完立即释放: 每个模型加载→使用→del+gc.collect→下一个
+      - SKIP_VECTOR=True: 默认跳过向量检索(BM25-only),准确率85.7%
+      - Qwen: 加载→分析→释放, 加载→生成→释放 (每查询加载2次)
+      - warmup() 仅预热BM25+ChromaDB,不加载任何大模型
+    - API修复: api.py/rag_pipeline.py 绝对导入→相对导入(from .xxx import)
+    - 新增 __init__.py + __main__.py 支持 python -m rag_in 启动
+    - 结果: 服务器稳定运行,15秒内响应,无内存崩溃
+    - 后续: 内存充裕(>5GB)时可设 SKIP_VECTOR=False 启用完整向量检索
+
+23. 完成: Chunk文档纳入BM25索引
+    - 问题: BM25只搜22条FAQ,chunk文档(合同/项目简介/分红)只在ChromaDB向量库,SKIP_VECTOR=True后搜不到
+    - 解决:
+      - 新建 chunks + chunks_fts 表,导入50条chunk文档(合同27+项目简介7+分红基数5+分红方式11)
+      - 脚本: rag_in/init_chunks_db.py
+      - SearchEngine.search_all() 同时搜FAQ+chunk,按score排序合并
+      - format_faq_context() 兼容faq和chunk两种结果类型
+      - search_once() trace记录兼容两种id(faq_id/chunk_id)
+    - 验证: "有什么项目"→自研项目, "项目简介"→详细描述, "分红怎么算"→分红计算 ✅
+
+24. 完成: 引导语修正 + 全模型按需加载 + 文件下载修复 (2026-06-13)
+    - 引导语: WELCOME_MSG 和 FOLLOW_UP_MSG 补充"索要《合作模式简介》"为流程第一步
+    - 全模型按需加载: SKIP_VECTOR=False, BGE-M3+Reranker 按需加载用完释放
+      - 内存不足时 try-except 自动降级为 BM25-only
+      - 服务器日志显示 3 个请求全部 200,无 segfault
+    - 文件下载修复:
+      - API 文件名 URL 编码: quote(os.path.basename(f))
+      - download 端点: path converter + unquote 解码
+    - 验证:
+      - "给我项目简介" → file_urls 返回 ✅, 引导语含"索要《合作模式简介》" ✅
+      - "分红怎么算" → 返回分红基数+分红方式文件 ✅
+      - "有什么项目" → 返回项目信息 ✅
+    - 文件意图关键词: 合作模式简介/项目简介/入伙合同/分红(4种意图,5个文件)
+
+25. 完成: 文件意图快速路径优化 (2026-06-13)
+    - 问题: 索要文件也要走完整RAG流程(Qwen分析+BM25+Qwen生成),耗时~15秒
+    - 解决: 文件意图命中后直接返回文件,跳过RAG全流程
+      - 快速路径1: 有新文件 → 立即返回文件+简短回复
+      - 快速路径2: 文件已发过 → 返回提示+引导语
+      - 仅非文件意图才走完整RAG
+    - 效果:
+      - "给我项目简介" 15s → 1.7s (快10倍)
+      - 重复要文件 15s → 0.0s (即时)
+      - "分红怎么算"命中文件意图 → 0.0s
+
+26. 完成: Embedding 模型 ONNX int8 量化 (2026-06-13)
+    - 问题: BGE-M3 (4.27GB) 内存不足无法加载, ONNX 导出 segfault
+    - 方案: 切换到 bge-base-zh-v1.5 (390MB) + ONNX int8 量化
+    - 量化结果:
+      - 原始: 390.7MB → ONNX int8: 103MB (压缩 75%)
+      - 向量维度: 768 (原 BGE-M3 为 1024)
+      - 编码速度: 0.03s/条 (CPU)
+    - 文件更新:
+      - setup_small_model.py: 下载+ONNX量化脚本
+      - chunk_config.json: embedding 模型路径和维度更新
+      - rag_pipeline.py: _load_embed() 改用 ONNX 模型加载
+      - init_chroma.py: 使用新模型重建向量库
+    - ChromaDB 重建: 72 条数据用新模型重新向量化
+    - Git 版本控制:
+      - .gitignore: 排除 models/ 和 chroma_db/
+      - 旧向量库已备份 (commit dc23f56)
+      - 新模型切换已提交 (commit c23310b)
+    - 内存优化: 模型加载仅 ~100MB (原 BGE-M3 需 2.5GB)
+
+27. 完成: 修复"没有底薪"查询问题 (2026-06-13)
+    - 问题: 用户问"没有底薪"时，LLM只回答"没有底薪。"过于简短
+    - 根因分析:
+      - BM25 搜索 "底薪" 返回 FAQ #hzhz_Q4 (置信度 0.192)
+      - FAQ 内容: "没有底薪，回报全部来自分红"
+      - Qwen 生成温度过低 (0.2)，导致回答过于保守
+    - 修复:
+      - 添加 "底薪" 到 DOC_TOPICS 关键词列表
+      - 添加同义词映射: "没有底薪"→"底薪", "无底薪"→"底薪", "不发工资"→"工资"
+      - 调整 Qwen 生成温度: 0.2 → 0.5
+      - 更新 ANSWER_SYSTEM 提示词: "回答简洁" → "回答要完整"
+    - 效果:
+      - 修复前: "没有底薪。"
+      - 修复后: "没有底薪，回报全部来自分红。"
+    - Git 提交: commit f6f28ac
+
+28. 完成: 修复分 红问题被误判为文件意图 (2026-06-13)
+    - 问题: 用户问"啥时候有分红呢"时，系统误判为索要文件，只返回文件不回答问题
+    - 根因: FILE_INTENT_MAP 中 '分红' 的关键词是 ['分红']，太宽泛
+    - 修复:
+      - 修改 '分红' 关键词为更精确的表达: '分红文件', '分红资料', '分红相关文件' 等
+      - 区分"询问分红问题"和"索要分红文件"两种意图
+    - 效果:
+      - 修复前: "啥时候有分红呢" → 只返回分红文件
+      - 修复后: "啥时候有分红呢" → RAG 流程回答"项目何时能有收益..."
+      - "给我分红文件" → 仍然正确触发文件发送
+    - Git 提交: commit 2f13a29
+
+29. 完成: 导入20个问答FAQ数据 (2026-06-13)
+    - 来源: rag_in/data/20个问答.doc (BOSS直聘高频问答)
+    - 提取方法: olefile + 手动解析 (LibreOffice未安装)
+    - 导入结果:
+      - 新增 21 条 FAQ (20qa_Q1 ~ 20qa_Q21)
+      - 总计 43 条 FAQ (原22条 + 新21条)
+      - answer_points 总计 151 条
+    - 新增FAQ覆盖:
+      - 简单介绍、远程参与、兼职、工资、团队人数
+      - 外包、投资、亏损、分红透明、拖欠分红
+      - 合同、IPO、项目进度、社保、沟通方式
+    - 边界检测补全:
+      - 新增关键词: 远程/居家/在家/兼职/全职/团队/人数/规模/投资/交钱/费用
+      - 修复: "可以远程参与吗?" "你们团队现在有多少人?" 不再被误拦
+    - 文件:
+      - rag_in/output/20qa_parsed.json: 21条FAQ JSON
+      - import_20qa.py: 导入脚本
+    - Git 提交: commit f4b4460
+
+30. 完成: 分红自动附带文件 (2026-06-16)
+    - 分红自动附带文件:
+      - 新增AUTO_ATTACH_MAP: 分红相关问题自动附带分红文件
+      - 触发词: 分红/分红权/分红比率/分红基数/分红方式/收益
+      - 行为: 走RAG回答问题的同时，自动附带分红基数+分红方式文件
+      - 示例: "分红怎么算" → RAG回答 + 自动附带2个分红文件
+    - 简化: 移除user_id（无实际业务需求），保留session_id管理对话状态
+    - Git 提交: commit 5ba210d, e3b5274
+
+31. 完成: 消息队列+熔断重试降级+Reranker ONNX (2026-06-16)
+    - 消息队列 (request_queue.py):
+      - Python Queue实现，无需外部依赖（Kafka太重）
+      - 工作线程池，支持异步提交
+      - 统计: 提交/完成/失败/超时/队列满
+    - 熔断重试降级 (circuit_breaker.py):
+      - 熔断器: CLOSED→OPEN→HALF_OPEN状态转换
+      - 重试: 指数退避，最多重试2次
+      - 降级链: 主路径失败自动切换备用路径
+      - 已集成到模型加载函数
+    - Reranker ONNX int8:
+      - 量化完成，推理快(0.04s)但分数异常
+      - 暂时恢复PyTorch版本保证准确性
+    - API新增: GET /rag/status 查看系统状态
+    - 性能瓶颈: Qwen 1.5B CPU推理~35s，需GPU或更小模型
+    - Git 提交: commit 1062756, 2ed107d
+
+32. 完成: Reranker 速度优化 (2026-06-16)
+    - 问题: Reranker 推理 19s，是主要瓶颈之一
+    - 根因: 候选内容太长（最长 2500 字符）+ 候选数量多（16个）
+    - 优化:
+      - 截断长内容: max_content_len=512 字符
+      - 限制候选数量: max_candidates=5
+    - 效果:
+      - Reranker: 19s → 9.4s (快 50%)
+      - 总耗时: 48s → 32s
+    - 当前瓶颈: Qwen 生成 18s
+    - Git 提交: commit 2cd3110
+
+33. 完成: 项目架构文档 (2026-07-01)
+    - 文件: architecture.md
+    - 内容: 3 张 Mermaid 架构图 + 脚本对照表
+    - 涉及: unstructured 三阶段 API 实现原理解析
+
+34. 完成: uv 环境重建 + 服务启动 (2026-07-01)
+    - uv venv: Python 3.12, 路径 D:\path\program\RAG_IN\.venv
+    - 依赖: fastapi, uvicorn, flask, jieba, chromadb, onnxruntime, rank-bm25, olefile, python-docx
+    - llama-cpp-python: 从 GitHub Releases 预编 wheel 安装 (0.3.32, py3-none-win_amd64)
+    - 部署方式: Flask (api.py), 端口 5000, 含聊天前端 index.html
+    - 权限规则: .claude/settings.local.json 新增 Bash(uv pip install *) 等规则
+
+35. 完成: 去掉 Flask，只用 FastAPI + 清理 Flask 残留 (2026-07-02)
+    - 删除: rag_in/api.py (Flask 版), requirements.txt 中 flask 依赖, venv 中 flask 包
+    - __main__.py: Flask → FastAPI (uvicorn, port 8000)
+    - api_fastapi.py: 补充前端 HTML 服务 + /eval BM25 评测实现
+    - 启动方式: python start_fastapi.py 或 python -m rag_in
+    - 访问: http://127.0.0.1:8000 (前端) | /docs (接口文档) | /rag/status (状态)
+
+36. 完成: 死代码与冗余代码清理 (2026-07-04)
+    - rag_pipeline.py:
+      - 移除 _release() 空函数及 5 处 try/finally 调用点 (analyze_query/search_vector/rerank/generate_answer/generate_clarification)
+      - 移除未使用的 _model_lock (threading.Lock)
+      - 添加顶层 import jieba，移除 _boost_keyword_match / search_once 中的内联重复导入
+      - 移除 _sanitize_answer / generate_answer 中的内联重复 import re
+    - eval_pipeline.py:
+      - 移除 11 个未使用导入: check_no_crash, check_latency, search_vector, deduplicate, rerank,
+        search_once, warmup, RERANK_THRESHOLD, ANSWER_SYSTEM, ANSWER_USER, FOLLOW_UP_MSG
+    - cache_manager.py: 移除未使用的 from functools import lru_cache
+    - api_fastapi.py: 移除定义但未使用的 PROJECT_ROOT
+    - 删除废弃脚本 (8个):
+      - debug_analyze.py, debug_expand.py, debug_exit.py, debug_search_once.py (一次性调试脚本)
+      - cleanup.py, cleanup_check.py (与RAG无关的系统清理工具)
+      - rag_in/chunk_contract.py (被 document-intelligence-splitter skill 替代)
+      - quantize_bge.py (针对已弃用的 BGE-M3 模型)
+    - 代码净减少: ~120 行 (空函数+调用点+重复导入+废弃代码)
+
+37. 完成: 本地模型迁移为 API 调用 (2026-07-05)
+    - 新增: rag_in/api_client.py (OpenAI 兼容 API 客户端, 单例+线程安全)
+      - chat_completion(): 替代 Qwen2.5-1.5B GGUF (llama-cpp-python)
+      - embed_texts(): 替代 bge-base-zh-v1.5 ONNX int8 (optimum.onnxruntime)
+      - rerank(): 替代 bge-reranker-v2-m3 (sentence-transformers)
+        - 优先走专用 Reranker API (配置 RAG_RERANK_MODEL)
+        - 不支持则 LLM 打分兜底
+      - 配置: 环境变量优先 (RAG_API_KEY/BASE_URL/CHAT_MODEL/EMBED_MODEL/RERANK_MODEL)，chunk_config.json 兜底
+    - 修改: rag_pipeline.py
+      - 删除: _llm_cache/_embed_cache/_reranker_cache + 3个_load函数 + SKIP_VECTOR
+      - 删除: llama-cpp-python / optimum.onnxruntime / sentence-transformers 引用
+      - analyze_query() → api_client.chat_completion()
+      - search_vector() → api_client.embed_texts()
+      - rerank() → api_client.rerank()
+      - generate_answer() → api_client.chat_completion()
+      - generate_clarification() → api_client.chat_completion()
+      - warmup() → 改为预热 API 客户端 + BM25 + ChromaDB
+      - search_once() 去掉 SKIP_VECTOR 分支, 异常处理改为通用 Exception
+    - 修改: init_chroma.py → 本地 ONNX → API embed_texts()
+    - 修改: eval_pipeline.py → 删除 load_llm() 调用; 修复导入路径(sys.path → 相对导入)
+    - 修改: chunk_config.json → 删除 models 本地路径, 新增 api 配置段
+    - 修改: requirements.txt → 删除 llama-cpp-python/optimum/sentence-transformers; 新增 openai>=1.0
+    - 修改: setup_env.sh → 删除 flask/model 文件检查; 新增 API 配置检查
+    - 修改: .gitignore → 新增 .env / .env.local 排除
+    - 删除: setup_small_model.py (不再需要下载本地模型)
+    - 删除: quantize_reranker.py (不再需要本地量化)
+    - 更新: architecture.md → 模型描述全部改为 API 方式
+    - 模型映射:
+      | 本地模型 | API 替代 | 配置 key |
+      |----------|----------|----------|
+      | Qwen2.5-1.5B GGUF | Chat Completions API | RAG_CHAT_MODEL |
+      | bge-base-zh-v1.5 ONNX | Embeddings API | RAG_EMBED_MODEL |
+      | bge-reranker-v2-m3 | Reranker API (LLM兜底) | RAG_RERANK_MODEL |
+    - 验证: 核心代码零本地模型引用残留; api_client.py 语法检查通过

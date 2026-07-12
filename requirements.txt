@@ -1,0 +1,28 @@
+# RAG_IN 项目完整依赖
+
+# === API 客户端（替代所有本地模型） ===
+openai>=1.0                      # OpenAI 兼容 API 客户端
+
+# === Web 框架 ===
+fastapi                         # REST API (api_fastapi.py)
+uvicorn                         # ASGI 服务器
+pydantic                        # 请求/响应模型
+
+# === 检索引擎 ===
+jieba                           # 中文分词 + FTS5 检索
+chromadb                        # 向量数据库
+rank-bm25                       # BM25 评估
+
+# === 监控 (可选) ===
+psutil                          # 进程内存监控
+
+# === 数据解析 ===
+olefile                         # .doc 二进制解析 (parser/extract_hzhz.py)
+
+# === 可观测性 ===
+mlflow>=3.0                     # 全链路追踪 + 可视化仪表盘
+
+# === 文档智能解析 (document-intelligence-splitter) ===
+unstructured[all-docs]          # 版面感知解析：PDF/DOCX/MD/PPTX 等
+python-docx                     # DOCX 解析
+pdf2image                       # PDF 图像转换 (hi_res 策略)

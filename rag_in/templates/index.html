@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>合伙人制度问答</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: "Microsoft YaHei", sans-serif; background: #f0f2f5; height: 100vh; display: flex; flex-direction: column; }
+        .header { background: #4a90d9; color: #fff; padding: 14px 20px; text-align: center; font-size: 18px; font-weight: bold; flex-shrink: 0; }
+        .chat-area { flex: 1; overflow-y: auto; padding: 20px; }
+        .msg { display: flex; margin-bottom: 16px; }
+        .msg.user { justify-content: flex-end; }
+        .msg.assistant { justify-content: flex-start; }
+        .bubble { max-width: 75%; padding: 12px 16px; border-radius: 12px; font-size: 15px; line-height: 1.7; word-break: break-word; white-space: pre-wrap; }
+        .msg.user .bubble { background: #4a90d9; color: #fff; border-bottom-right-radius: 4px; }
+        .msg.assistant .bubble { background: #fff; color: #333; border-bottom-left-radius: 4px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .msg.system .bubble { background: #fff3cd; color: #856404; font-size: 13px; margin: 0 auto; border-radius: 8px; }
+        .file-link { display: inline-block; margin: 6px 4px 0 0; padding: 6px 14px; background: #e8f4fd; color: #1a73e8; border-radius: 6px; font-size: 13px; text-decoration: none; border: 1px solid #b6daff; }
+        .file-link:hover { background: #d0e8fd; }
+        .input-area { display: flex; gap: 10px; padding: 16px 20px; background: #fff; border-top: 1px solid #e0e0e0; flex-shrink: 0; }
+        .input-area input { flex: 1; padding: 12px 16px; font-size: 15px; border: 2px solid #ddd; border-radius: 8px; outline: none; }
+        .input-area input:focus { border-color: #4a90d9; }
+        .input-area button { padding: 12px 24px; font-size: 15px; background: #4a90d9; color: #fff; border: none; border-radius: 8px; cursor: pointer; }
+        .input-area button:hover { background: #357abd; }
+        .input-area button:disabled { background: #a0c4e8; cursor: not-allowed; }
+        .typing { padding: 12px 16px; font-size: 14px; color: #999; }
+        .typing span { animation: blink 1.2s infinite; }
+        @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+    </style>
+</head>
+<body>
+    <div class="header">合伙人制度问答</div>
+    <div class="chat-area" id="chatArea"></div>
+    <div class="input-area">
+        <input type="text" id="queryInput" placeholder="输入你的问题..." autofocus>
+        <button id="sendBtn" onclick="sendMessage()">发送</button>
+    </div>
+
+    <script>
+        const chatArea = document.getElementById('chatArea');
+        const queryInput = document.getElementById('queryInput');
+        const sendBtn = document.getElementById('sendBtn');
+        let sessionId = '';
+        let isSending = false;
+
+        queryInput.addEventListener('keydown', e => {
+            if (e.key === 'Enter' && !isSending) sendMessage();
+        });
+
+        function addMessage(role, content, fileUrls) {
+            const div = document.createElement('div');
+            div.className = `msg ${role}`;
+            let html = `<div class="bubble">${escapeHtml(content)}</div>`;
+            if (fileUrls && fileUrls.length > 0) {
+                const links = fileUrls.map(url => {
+                    const name = decodeURIComponent(url.split('/').pop());
+                    return `<a class="file-link" href="${url}" target="_blank">${name}</a>`;
+                }).join('');
+                html = `<div class="bubble">${escapeHtml(content)}<br>${links}</div>`;
+            }
+            div.innerHTML = html;
+            chatArea.appendChild(div);
+            chatArea.scrollTop = chatArea.scrollHeight;
+        }
+
+        function addTyping() {
+            const div = document.createElement('div');
+            div.className = 'msg assistant';
+            div.id = 'typing';
+            div.innerHTML = '<div class="typing"><span>正在思考...</span></div>';
+            chatArea.appendChild(div);
+            chatArea.scrollTop = chatArea.scrollHeight;
+        }
+
+        function removeTyping() {
+            const el = document.getElementById('typing');
+            if (el) el.remove();
+        }
+
+        async function sendMessage() {
+            const query = queryInput.value.trim();
+            if (!query || isSending) return;
+
+            isSending = true;
+            sendBtn.disabled = true;
+            queryInput.value = '';
+            addMessage('user', query);
+            addTyping();
+
+            try {
+                const res = await fetch('/rag/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ query, session_id: sessionId })
+                });
+                const data = await res.json();
+                removeTyping();
+
+                if (data.session_id) sessionId = data.session_id;
+
+                // 欢迎语 (新session首次)
+                if (data.welcome) {
+                    addMessage('assistant', data.welcome);
+                }
+
+                // 回答
+                if (data.answer) {
+                    addMessage('assistant', data.answer, data.file_urls);
+                }
+            } catch (e) {
+                removeTyping();
+                addMessage('system', '请求失败: ' + e.message);
+            }
+
+            isSending = false;
+            sendBtn.disabled = false;
+            queryInput.focus();
+        }
+
+        function escapeHtml(text) {
+            const d = document.createElement('div');
+            d.textContent = text;
+            return d.innerHTML;
+        }
+    </script>
+</body>
+</html>

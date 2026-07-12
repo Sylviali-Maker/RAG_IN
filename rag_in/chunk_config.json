@@ -1,0 +1,79 @@
+{
+  "api": {
+    "api_key": "",
+    "base_url": "https://api.openai.com/v1",
+    "chat_model": "gpt-4o-mini",
+    "embed_model": "text-embedding-3-small",
+    "rerank_model": "",
+    "__comment__": "环境变量 RAG_API_KEY / RAG_BASE_URL / RAG_CHAT_MODEL / RAG_EMBED_MODEL / RAG_RERANK_MODEL 优先"
+  },
+  "vector_db": {
+    "engine": "ChromaDB",
+    "path": "rag_in/chroma_db",
+    "collection": "rag_bgem3",
+    "embedding_model": "BAAI/bge-base-zh-v1.5-onnx-int8",
+    "dimensions": 768,
+    "total_items": 72,
+    "distance": "cosine"
+  },
+  "chunk_strategy": {
+    "default": {
+      "chunk_size": 512,
+      "chunk_overlap": 50,
+      "max_characters": 1536,
+      "new_after_n_chars": 1536,
+      "overlap": 150,
+      "strategy": "hi_res",
+      "infer_table_structure": true,
+      "table_atomic": true,
+      "table_format": "html",
+      "include_orig_elements": true
+    },
+    "documents": [
+      {
+        "doc_source": "1 基础通用 第34版_入伙合同.doc",
+        "input": "rag_in/data/1 基础通用 第34版_入伙合同.doc",
+        "output": "rag_in/output/contract_chunks.json",
+        "total_chunks": 27,
+        "element_count": 811,
+        "type_distribution": {
+          "compositeelement": 19,
+          "table": 8
+        }
+      },
+      {
+        "doc_source": "2 项目简介 完全.doc",
+        "input": "rag_in/data/2 项目简介 完全.doc",
+        "output": "rag_in/output/project_intro_chunks.json",
+        "total_chunks": 7,
+        "element_count": 14,
+        "type_distribution": {
+          "compositeelement": 5,
+          "table": 2
+        }
+      },
+      {
+        "doc_source": "21 分红基数-常用 第34版.doc",
+        "input": "rag_in/data/21 分红基数-常用 第34版.doc",
+        "output": "rag_in/output/fenhong_jishu_chunks.json",
+        "total_chunks": 5,
+        "element_count": 10,
+        "type_distribution": {
+          "compositeelement": 1,
+          "table": 4
+        }
+      },
+      {
+        "doc_source": "31 分红方式-比率 第34版.doc",
+        "input": "rag_in/data/31 分红方式-比率 第34版.doc",
+        "output": "rag_in/output/fenhong_fangshi_chunks.json",
+        "total_chunks": 11,
+        "element_count": 303,
+        "type_distribution": {
+          "compositeelement": 11,
+          "table": 0
+        }
+      }
+    ]
+  }
+}
